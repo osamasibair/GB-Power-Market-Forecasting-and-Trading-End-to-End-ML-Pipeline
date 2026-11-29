@@ -68,16 +68,18 @@ lag_base = ["demand_lag_recent", "demand_lag_336", "demand_roll_96"]
 # each model's search ranges: where the starting rule puts them (validation.starting_range, see suggest), then every
 # widening by the rule (validation.edge_settings), one step past the end its best setting reached, each listed in
 # docs/decisions.md. After the first search (published_4w): both models' trees (500 to 1000), LightGBM's leaves (10 to
-# 5) and XGBoost's depth (4 to 3)
+# 5) and XGBoost's depth (4 to 3). After the second (published_wide1_4w): both models' trees (1000 to 2000), LightGBM's
+# leaves (5 to 2, the fewest a tree can have) and L2 (5 to 10), and XGBoost's depth (3 to 2)
 ranges = {
-    "lightgbm": {"n_estimators": (20, 1000), "learning_rate": (0.02, 0.5), "num_leaves": (5, 100),
+    "lightgbm": {"n_estimators": (20, 2000), "learning_rate": (0.02, 0.5), "num_leaves": (2, 100),
                  "min_child_samples": (5, 100), "subsample": (0.2, 1.0), "colsample_bytree": (0.2, 1.0),
-                 "reg_lambda": (0.0, 5.0)},
-    "xgboost": {"n_estimators": (20, 1000), "learning_rate": (0.1, 1.0), "max_depth": (3, 8),
+                 "reg_lambda": (0.0, 10.0)},
+    "xgboost": {"n_estimators": (20, 2000), "learning_rate": (0.1, 1.0), "max_depth": (2, 8),
                 "min_child_weight": (0.2, 5.0), "subsample": (0.2, 1.0), "colsample_bytree": (0.2, 1.0),
                 "reg_lambda": (0.2, 5.0)},
 }
-widened = {"lightgbm": {"n_estimators": (20, 500), "num_leaves": (10, 100)},  # each widened setting's starting range
+# each widened setting's starting range
+widened = {"lightgbm": {"n_estimators": (20, 500), "num_leaves": (10, 100), "reg_lambda": (0.0, 5.0)},
            "xgboost": {"n_estimators": (20, 500), "max_depth": (4, 8)}}
 
 
@@ -193,13 +195,13 @@ def compare(name, settings, options, years, board=None, tag="", worker=0, worker
 
 # each model's study is named after the last time its search changed; "published": a new study for both when their
 # defaults became the libraries' own (100 trees, learning rates of 0.1 and 0.3), after wide2_4w started from 500 trees
-# and 0.05; "published_wide1": the first widening of those ranges
-search_round = {"lightgbm": "published_wide1_4w", "xgboost": "published_wide1_4w"}
-# ends of a range that can't go further, so a best setting there isn't a reason to widen: no L2 penalty is the least,
-# rows and columns can't be sampled above all of them, and XGBoost's learning rate can't go above 1 (its documented
+# and 0.05; "published_wide1" and "published_wide2": the first and second widenings of those ranges
+search_round = {"lightgbm": "published_wide2_4w", "xgboost": "published_wide2_4w"}
+# ends of a range that can't go further, so a best setting there isn't a reason to widen: a tree needs at least 2
+# leaves and 1 level, no L2 penalty is the least, rows and columns can't be sampled above all of them, and XGBoost's learning rate can't go above 1 (its documented
 # range is 0 to 1; LightGBM's has no top, so its 0.5 is still an edge)
-natural_ends = {("reg_lambda", "low"): 0.0, ("subsample", "high"): 1.0, ("colsample_bytree", "high"): 1.0,
-                ("learning_rate", "high"): 1.0}
+natural_ends = {("num_leaves", "low"): 2, ("max_depth", "low"): 1, ("reg_lambda", "low"): 0.0, ("subsample", "high"): 1.0,
+                ("colsample_bytree", "high"): 1.0, ("learning_rate", "high"): 1.0}
 
 
 def study_name(name, days, sampler_seed=42):

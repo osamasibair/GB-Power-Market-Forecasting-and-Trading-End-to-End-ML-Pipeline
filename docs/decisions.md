@@ -283,3 +283,25 @@ test-influenced choices were remade on validation data.
   the CPU, which took over half of every training step. The batches, their order and the results are unchanged.
 - **Timing on one 4090:** about 0.02–0.05 s per batch depending on the lookback. That puts the full PatchTST run at about
   45–85 GPU hours, about 11–21 hours on the 4 GPUs.
+
+---
+
+## 29 November 2026 (evening): the second boosting widening
+
+LightGBM and XGBoost, second search (`published_wide1_4w`): both finished all 9 steps and their default versions. The
+best settings at an edge were:
+- both models' number of trees, near the top of 20–1,000 (LightGBM 960, XGBoost 914);
+- LightGBM's leaves, at the bottom of 5–100;
+- LightGBM's L2, near the top of 0–5 (4.77);
+- XGBoost's depth, at the bottom of 3–8.
+
+Widened by one step each, as the rule says, and both searches rerun from scratch (`published_wide2_4w`):
+
+| Setting | Before | After |
+|---|---|---|
+| trees (both) | 20–1,000 | 20–2,000 |
+| leaves, LightGBM | 5–100 | 2–100 (2 is the fewest a tree can have, so it can't be widened again) |
+| L2, LightGBM | 0–5 | 0–10 |
+| depth, XGBoost | 3–8 | 2–8 |
+
+The test-year scores this search printed were seen. They aren't used: only the final rerun's models count.
