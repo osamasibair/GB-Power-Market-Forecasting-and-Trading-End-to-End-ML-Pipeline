@@ -39,6 +39,7 @@ from forecast_windows import (
     gap_steps,
     horizon,
     names,
+    sort_quantiles,
 )
 
 model_name = "amazon/chronos-2"
@@ -80,7 +81,7 @@ def forecast(pipeline, demand, cov, positions, context, use_covariates):
     inputs = day_inputs(demand, cov, positions, context, use_covariates)
     predicted, _ = pipeline.predict_quantiles(inputs, prediction_length=steps_ahead, quantile_levels=quantile_levels)
     # sorted so the 10% forecast can never sit above the median or the median above the 90%
-    return np.sort(np.stack([p[0, gap_steps:, :].numpy() for p in predicted]), axis=-1)
+    return sort_quantiles(np.stack([p[0, gap_steps:, :].numpy() for p in predicted]))
 
 
 def training_series(demand, cov, end):

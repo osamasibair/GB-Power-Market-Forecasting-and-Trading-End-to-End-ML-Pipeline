@@ -33,7 +33,7 @@ def test_patchtst_is_scored_on_each_validation_year_by_a_model_trained_before_it
     monkeypatch.setattr(validation, "folds", [("2024-02-15", "2024-03-01"), ("2024-03-01", "2024-03-15")])
     import forecast_windows
     monkeypatch.setattr(forecast_windows, "first_training_day", "2023-12-14")
-    years = validation.patchtst_years(df, {"epochs": 2, "d_model": 16, "hidden": 32, "train_stride": 16})
+    years = validation.patchtst_years(df, {"epochs": 2, "d_model": 16, "heads": 4, "d_ff": 32, "batch_size": 64})
     assert len(years) == 2
     assert all(y["loss"] > 0 and 0 < y["mape"] < 50 and y["epochs"] == 2 for y in years)
 
@@ -55,7 +55,7 @@ def test_every_history_length_is_trained_on_the_same_days(monkeypatch):
     monkeypatch.setattr(patchtst.PatchTSTForecaster, "fit", fit)
     for days in (7, 42):
         try:
-            validation.patchtst_years(df, {"history_days": days, "train_stride": 16})
+            validation.patchtst_years(df, {"history_days": days})
         except StopIteration:
             pass
     assert (trained[7] == trained[42]).all()
@@ -106,7 +106,7 @@ def test_the_year_being_scored_is_never_used_to_choose_when_to_stop_training(mon
         return real_fit(self, df, starts, **kwargs)
 
     monkeypatch.setattr(patchtst.PatchTSTForecaster, "fit", fit)
-    validation.patchtst_years(df, {"epochs": 2, "d_model": 16, "hidden": 32, "train_stride": 16})
+    validation.patchtst_years(df, {"epochs": 2, "d_model": 16, "heads": 4, "d_ff": 32, "batch_size": 64})
     assert calls == [{"epochs": 2}]  # no validation windows passed in, so nothing is picked from the scored year
 
 
@@ -116,3 +116,20 @@ def test_the_best_so_far_is_the_lowest_loss_among_the_first_trials_up_to_each_ch
     values = [300.0, 310.0, 295.0] + [299.0] * 37 + [290.0] + [299.0] * 10
     assert best_so_far(values) == [(20, 295.0), (40, 295.0)]
     assert best_so_far(values, checkpoints=(20, 41)) == [(20, 295.0), (41, 290.0)]
+
+def test_steps_on_the_1_2_5_scale():
+    from validation import scale_step, starting_range
+
+    assert scale_step(100, 2) == 500 and scale_step(100, -2) == 20
+    assert scale_step(31, 1) == 50 and scale_step(31, -1) == 20  # between two marks: the first step is the next mark
+    assert scale_step(0.3, 2) == 1.0 and scale_step(0.3, -2) == pytest.approx(0.1)
+    assert starting_range(1.0, "number", high_limit=1.0) == pytest.approx((0.2, 1.0))
+    assert starting_range(16, "doubling") == (4, 64) and starting_range(3, "count", low_limit=1) == (1, 5)
+
+
+def test_a_default_of_0_runs_to_the_top_the_other_model_of_its_pair_gets():
+    from validation import starting_range
+
+    assert starting_range(0, "number", pair_high=5.0) == (0.0, 5.0)
+    with pytest.raises(ValueError, match="pair"):
+        starting_range(0, "number")

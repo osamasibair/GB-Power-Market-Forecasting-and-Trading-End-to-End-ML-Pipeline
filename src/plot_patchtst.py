@@ -15,7 +15,7 @@ from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.ticker import FuncFormatter
 
 from db import load_table, save_table
-from forecast_windows import day_windows, gap_steps, history_steps, horizon
+from forecast_windows import day_windows, gap_steps, history_steps, horizon, steps_ahead
 
 docs, models = Path("docs"), Path("models")
 ink, muted, grid = "#0b0b0b", "#52514e", "#e4e3df"
@@ -109,8 +109,8 @@ def influence(df, model, starts):
 
     history, future, _ = model.tensors(df, starts)
     history.requires_grad_(True)
-    median = model.net(history, future)[..., 1]
-    grads = np.zeros((horizon, history_steps))
+    median = model.net(history, future)[:, gap_steps:, 1]  # the forecast day, after the 16 hours from the cutoff
+    grads = np.zeros((horizon, history.shape[1]))
     for step in range(horizon):
         (gradient,) = torch.autograd.grad(median[:, step].sum(), history, retain_graph=True)
         grads[step] = gradient.abs().mean(dim=0).numpy()
@@ -163,8 +163,8 @@ def summary_text(model):
     except ImportError:
         lines.append("(install torchinfo for the table)")
     else:
-        n_covariates = len(model.cov_mean)
-        lines.append(str(summary(model.net, input_size=[(1, history_steps), (1, horizon, n_covariates)], verbose=0)))
+        n_inputs = len(model.input_mean)
+        lines.append(str(summary(model.net, input_size=[(1, model.history()), (1, steps_ahead, n_inputs)], verbose=0)))
     (docs / "patchtst_summary.txt").write_text("\n".join(lines) + "\n")
     return parameters
 

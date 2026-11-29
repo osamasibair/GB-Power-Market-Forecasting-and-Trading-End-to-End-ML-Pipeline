@@ -20,6 +20,8 @@ selection, and read past demand through lag columns. One command runs all of a m
 5-9. The final model, as for every model (src/final_model.py): the tuned settings trained with each of the five seeds
    up to the calibration year and up to the test year, the forecasts averaged, the 80% range calibrated on the
    calibration year, and the result added to transformer_forecasts and transformer_calibration as <model>_tuned.
+Then the default version, as for every model with settings to choose: steps 5-9 with the library's defaults and the
+step 1 lookback, saved as <model>_default.
 Every step's runs are split across the workers. Worker 0 also saves the lookback (models/<model>_lookback.json) and the
 settings (models/<model>_tuned.json).
     python src/tune_boosting.py --model lightgbm --workers 4 --worker 0     (and --worker 1, 2, 3 at the same time)
@@ -39,8 +41,8 @@ import optuna
 import pandas as pd
 
 from evaluate import metrics
-from forecast_windows import first_training_day, known_inputs, lookbacks
-from parallel import Board, keep_file, sampler, search, shared, storage
+from forecast_windows import first_training_day, known_inputs, lookbacks, sort_quantiles
+from parallel import Board, keep_file, sampler, search, shared, start_with, storage
 from validation import before, best_so_far, edge_settings, fold_rows, folds, pinball_mw
 
 models = Path("models")
@@ -50,12 +52,12 @@ quantiles = (0.1, 0.5, 0.9)
 target = "demand"
 warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
 
-# the defaults: each library's own, apart from the number of trees and the learning rate, which start where
-# src/train.py's LightGBM does
+# the defaults: each library's own published defaults, every one of them (LightGBM 4.7.0's LGBMRegressor, XGBoost
+# 3.4.1's XGBRegressor: 100 trees, a learning rate of 0.1 and 0.3), as every model starts from its published defaults
 defaults = {
-    "lightgbm": {"n_estimators": 500, "learning_rate": 0.05, "num_leaves": 31, "min_child_samples": 20,
+    "lightgbm": {"n_estimators": 100, "learning_rate": 0.1, "num_leaves": 31, "min_child_samples": 20,
                  "subsample": 1.0, "colsample_bytree": 1.0, "reg_lambda": 0.0},
-    "xgboost": {"n_estimators": 500, "learning_rate": 0.05, "max_depth": 6, "min_child_weight": 1.0,
+    "xgboost": {"n_estimators": 100, "learning_rate": 0.3, "max_depth": 6, "min_child_weight": 1.0,
                 "subsample": 1.0, "colsample_bytree": 1.0, "reg_lambda": 1.0},
 }
 # the lags every lookback has: same time yesterday (or two days ago), same time last week, and the 24 hour average
@@ -64,25 +66,31 @@ lag_base = ["demand_lag_recent", "demand_lag_336", "demand_roll_96"]
 
 
 def suggest(name, trial):
-    """The settings to try in this trial: the same kinds of setting for both models, each model with its own ranges.
-    The rule, the same for every model (validation.edge_settings): a range whose best setting comes out in its outer
-    10% is widened and that model's search rerun, so each model's best version lies inside what is searched. Widened
-    after the first search for both (fewer leaves, shallower trees, more rows per leaf, fewer columns, a higher learning
-    rate), and after the second for LightGBM's leaves (down to 2) and XGBoost's learning rate (up to 1)."""
+    """The settings to try in this trial: each library's own settings, each starting two steps either side of its
+    published default, by the rule every model's ranges start from (validation.starting_range): two steps on the 1-2-5
+    scale for numbers (searched on the log scale), the default +-2 for tree depth, stopping at a setting's natural limit.
+    A default of 0 has no steps on that scale, so it runs from 0 to the top the same setting gets in the other model of
+    its pair: LightGBM's L2 runs to XGBoost's top (5). Both L2 penalties are searched on a linear scale, so they're
+    searched the same way. Then the rule every model's search
+    follows (validation.edge_settings): a range whose best setting comes out in its outer 10% is widened and that
+    model's search rerun, so each model's best version lies inside what is searched."""
     common = {
-        "n_estimators": trial.suggest_int("n_estimators", 100, 5000, log=True),
-        "learning_rate": trial.suggest_float("learning_rate", 0.005, 0.5 if name == "lightgbm" else 1.0, log=True),
+        "n_estimators": trial.suggest_int("n_estimators", 20, 500, log=True),
+        "learning_rate": trial.suggest_float("learning_rate", *((0.02, 0.5) if name == "lightgbm" else (0.1, 1.0)),
+                                             log=True),
     }
     if name == "lightgbm":
-        size = {"num_leaves": trial.suggest_int("num_leaves", 2, 255, log=True),
-                "min_child_samples": trial.suggest_int("min_child_samples", 5, 1000, log=True)}
+        size = {"num_leaves": trial.suggest_int("num_leaves", 10, 100, log=True),
+                "min_child_samples": trial.suggest_int("min_child_samples", 5, 100, log=True)}
+        l2 = (0.0, 5.0)
     else:
-        size = {"max_depth": trial.suggest_int("max_depth", 1, 12),
-                "min_child_weight": trial.suggest_float("min_child_weight", 0.01, 100.0, log=True)}
+        size = {"max_depth": trial.suggest_int("max_depth", 4, 8),
+                "min_child_weight": trial.suggest_float("min_child_weight", 0.2, 5.0, log=True)}
+        l2 = (0.2, 5.0)
     return {**common, **size,
-            "subsample": trial.suggest_float("subsample", 0.5, 1.0),
-            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.2, 1.0),
-            "reg_lambda": trial.suggest_float("reg_lambda", 0.0, 10.0)}
+            "subsample": trial.suggest_float("subsample", 0.2, 1.0, log=True),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.2, 1.0, log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", *l2)}
 
 
 def make_model(name, settings, quantile, seed=42):
@@ -131,11 +139,11 @@ def columns_for(days):
 
 
 def quantile_forecasts(name, settings, columns, fit_part, rows, seed=42):
-    """The 10%, 50% and 90% forecasts for `rows`, shape (rows, 3), from three models trained on fit_part. Sorted along
-    the last axis, so they never cross."""
+    """The 10%, 50% and 90% forecasts for `rows`, shape (rows, 3), from three models trained on fit_part, sorted by the
+    step every model's forecasts go through (forecast_windows.sort_quantiles), so they never cross."""
     out = [make_model(name, settings, q, seed).fit(fit_part[columns], fit_part[target]).predict(rows[columns])
            for q in quantiles]
-    return np.sort(np.stack(out, axis=1), axis=1)
+    return sort_quantiles(np.stack(out, axis=1))
 
 
 def year_scores(name, settings, columns, years, seed=42):
@@ -169,14 +177,15 @@ def compare(name, settings, options, years, board=None, tag="", worker=0, worker
     return sorted(results, key=lambda r: (r["loss"], len(r["columns"])))  # on a tie, the option with fewer columns
 
 
-# each model's study is named after the last time its ranges were widened, so a model whose ranges didn't change keeps
-# its finished trials; "4w": a new study for every model when searches started running 4 trials at a time
-search_round = {"lightgbm": "wide2_4w", "xgboost": "wide2_4w"}
-# ends of a range that can't go further, so a best setting there isn't a reason to widen: a tree needs at least 2
-# leaves and 1 level, no L2 penalty is the least, rows and columns can't be sampled above all of them, and XGBoost's
-# learning rate can't go above 1 (its documented range is 0 to 1; LightGBM's has no top, so its 0.5 is still an edge)
-natural_ends = {("num_leaves", "low"): 2, ("max_depth", "low"): 1, ("reg_lambda", "low"): 0.0, ("subsample", "high"): 1.0,
-                ("colsample_bytree", "high"): 1.0, ("learning_rate", "high"): 1.0}
+# each model's study is named after the last time its search changed; "published": a new study for both when their
+# defaults became the libraries' own (100 trees, learning rates of 0.1 and 0.3), after wide2_4w started from 500 trees
+# and 0.05
+search_round = {"lightgbm": "published_4w", "xgboost": "published_4w"}
+# ends of a range that can't go further, so a best setting there isn't a reason to widen: no L2 penalty is the least,
+# rows and columns can't be sampled above all of them, and XGBoost's learning rate can't go above 1 (its documented
+# range is 0 to 1; LightGBM's has no top, so its 0.5 is still an edge)
+natural_ends = {("reg_lambda", "low"): 0.0, ("subsample", "high"): 1.0, ("colsample_bytree", "high"): 1.0,
+                ("learning_rate", "high"): 1.0}
 
 
 def study_name(name, days, sampler_seed=42):
@@ -187,7 +196,7 @@ def study_name(name, days, sampler_seed=42):
 
 
 def tuned_forecasts(name, df, calib, test, settings, columns, calibration_start, split_date, seeds=seeds, board=None,
-                    tag="", worker=0, workers=1):
+                    tag="", worker=0, workers=1, key=None):
     """The tuned model's forecasts and 80% range on the calibration and test years, made like every other model's
     (src/final_model.py): each seed trained from the first training day to the calibration year to forecast it and
     calibrate the range, then to the test year to forecast that, the runs split across the workers. Each seed's
@@ -200,7 +209,7 @@ def tuned_forecasts(name, df, calib, test, settings, columns, calibration_start,
     calibration_runs, test_runs = seed_runs(
         lambda seed, part: quantile_forecasts(name, settings, columns, fit_parts[part], forecast_rows[part], seed),
         seeds, board, tag, worker, workers)
-    return combine(f"{name}_tuned", calibration_runs, test_runs, calib[target].to_numpy(), test[target].to_numpy())
+    return combine(key or f"{name}_tuned", calibration_runs, test_runs, calib[target].to_numpy(), test[target].to_numpy())
 
 
 def confirm(name, trials, columns, years, scores=None, board=None, tag="", worker=0, workers=1):
@@ -280,8 +289,7 @@ if __name__ == "__main__":
     study = optuna.create_study(study_name=study_name(name, days, args.sampler_seed), storage=shared_db,
                                 load_if_exists=True, direction="minimize")
     study.sampler = sampler(study, worker, args.sampler_seed)
-    if not study.trials and worker == 0:
-        study.enqueue_trial(defaults[name])
+    start_with(study, board, defaults[name], worker, workers)
     print(f"\n2. {name}: lookback {days} days, {args.trials} trials shared by {workers} worker(s), tuning by the "
           "pinball loss in MW")
 
@@ -337,8 +345,12 @@ if __name__ == "__main__":
     result = tuned_forecasts(name, df, calib, test, settings, columns_for(final_days), calibration_start, split_date,
                              board=board, tag=f"final|{study.study_name}|{best.number}|{final_days}", worker=worker,
                              workers=workers)
+    print(f"\ndefault version, steps 5-9: the library's defaults with the step 1 lookback ({days} days)")
+    default_result = tuned_forecasts(name, df, calib, test, defaults[name], columns, calibration_start, split_date,
+                                     seeds=seeds_for(defaults[name]), board=board, tag=f"default|{days}",
+                                     worker=worker, workers=workers, key=f"{name}_default")
     if worker != 0:
-        print(f"worker {worker} done: worker 0 saves the choices and the final model")
+        print(f"worker {worker} done: worker 0 saves the choices and the final models")
         raise SystemExit  # finished without an error, so a command chained after this one runs
 
     from final_model import save
@@ -353,6 +365,8 @@ if __name__ == "__main__":
     keep_file(board, tuned_path)
     m = save(f"{name}_tuned", result)
     spread = result["seed_mapes"]
+    print("\ndefault version:")
+    m_default = save(f"{name}_default", default_result)
 
     docs.mkdir(exist_ok=True)
     import matplotlib.pyplot as plt
@@ -368,6 +382,9 @@ if __name__ == "__main__":
                      "validation_loss_5_seeds_std": confirmed[0]["std"], "default_validation_loss": default_loss,
                      "trials": len(done),
                      "test_mape": m["mape"], "test_coverage": m["coverage"], "test_width": m["width"],
+                     "test_coverage_raw": result["test_coverage_before"], "default_test_mape": m_default["mape"],
+                     "default_test_coverage": m_default["coverage"],
+                     "default_test_coverage_raw": default_result["test_coverage_before"],
                      "test_mape_single_seed_mean": float(np.mean(spread)),
                      "test_mape_single_seed_std": float(np.std(spread, ddof=1))},
             files=[tuned_path, lookback_path])

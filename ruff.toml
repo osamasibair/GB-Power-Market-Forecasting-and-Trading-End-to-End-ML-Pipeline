@@ -1,0 +1,2 @@
+# the official PatchTST files are kept exactly as published, so they are not linted
+extend-exclude = ["src/patchtst_official"]

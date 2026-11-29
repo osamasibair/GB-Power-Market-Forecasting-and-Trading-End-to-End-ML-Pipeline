@@ -14,10 +14,9 @@ from db import load_table, save_table
 from evaluate import metrics
 from forecast_windows import (
     day_windows,
-    first_training_day,
     horizon,
     longest_history,
-    windows,
+    training_windows,
 )
 from tracking import log_run
 
@@ -100,16 +99,14 @@ def patchtst(df, calib_days, test_days, actual_calib, actual_test, calibration_s
         early = PatchTSTForecaster(**{**settings, "seed": seed})
         print(f"patchtst, seed {seed}: training on data before the calibration year for {epochs} epochs (the calibration "
               "loss is only recorded, for the learning curve, not used to choose anything)")
-        early.fit(df, windows(df.index, first=first_training_day, last=calibration_start,
-                              stride=early.settings["train_stride"], history=longest_history),
-                  valid=calib_days, epochs=epochs, verbose=True, keep_best=False)
+        early.fit(df, training_windows(df.index, last=calibration_start, history=longest_history), valid=calib_days,
+                  epochs=epochs, verbose=True)
         early_runs.append(early.predict(df, calib_days).reshape(-1, 3))
         losses_kept.append(early.valid_losses)
 
         print(f"patchtst, seed {seed}: training on all data before {split_date} for {epochs} epochs")
         final = PatchTSTForecaster(**{**settings, "seed": seed})
-        final.fit(df, windows(df.index, first=first_training_day, last=split_date, stride=final.settings["train_stride"],
-                              history=longest_history), epochs=epochs, verbose=True)
+        final.fit(df, training_windows(df.index, last=split_date, history=longest_history), epochs=epochs, verbose=True)
         final_runs.append(final.predict(df, test_days).reshape(-1, 3))
         models_kept.append(final)
     calib, test = np.mean(early_runs, axis=0), np.mean(final_runs, axis=0)

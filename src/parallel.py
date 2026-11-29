@@ -93,13 +93,27 @@ def sampler(study, worker, seed=42):
     return optuna.samplers.TPESampler(seed=seed + 1000 * worker + len(study.trials))
 
 
-def search(study, objective, trials, wait=time.sleep):
+def start_with(study, board, params, worker=0, workers=1, wait=time.sleep):
+    """Queue `params` (the model's defaults) as the study's first trial before any worker starts searching: worker 0
+    queues it, once even if it's started again, and the other workers wait until it's queued, so the first trial is the
+    defaults whichever worker reaches the search first."""
+    def queue(job):
+        if not study.trials:
+            study.enqueue_trial(params)
+        return True
+
+    shared(board, f"first trial|{study.study_name}", [["defaults"]], queue, worker, workers, wait)
+
+
+def search(study, objective, trials, wait=time.sleep, cannot_run=()):
     """Run trials until `trials` have been started across all the workers, wait for the other workers to finish theirs,
     and return the first `trials` finished trials (by trial number): the same trials on every worker. A trial that
-    failed (its worker stopped) doesn't count, so another is run in its place."""
+    failed doesn't count, so another is run in its place: one whose worker stopped, or one whose settings raised one of
+    the `cannot_run` exceptions before training (settings the model's code can't build, or that don't fit in the
+    memory), so every model gets the same number of trained trials."""
     while True:
         while len(study.get_trials(deepcopy=False, states=counted)) < trials:
-            study.optimize(objective, n_trials=1)
+            study.optimize(objective, n_trials=1, catch=cannot_run)
         while study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.RUNNING,)):
             optuna.storages.fail_stale_trials(study)
             wait(poll_seconds)

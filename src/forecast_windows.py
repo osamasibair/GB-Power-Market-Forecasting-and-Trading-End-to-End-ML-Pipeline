@@ -9,6 +9,7 @@ longest_history = max(lookbacks) * 48
 first_training_day = "2022-04-20"  # the first midnight with the longest history and the gap behind it: every model trains from here
 gap_steps = 32
 horizon = 48
+steps_ahead = gap_steps + horizon  # from the 08:00 cutoff to the end of the forecast day: what sequence models forecast
 # tomorrow's weather and calendar, given to every model with no selection: every physically motivated input, so no model
 # chooses the inputs and none is favoured, and each model decides for itself how much to use each one. Read as numbers:
 covariates = ["temperature_2m", "shortwave_radiation", "hdd", "is_holiday", "is_christmas", "temperature_24h",
@@ -53,6 +54,21 @@ def windows(index, first=None, last=None, stride=1, history=history_steps):
     return starts
 
 
+def training_windows(index, last, history=None):
+    """Every half-hourly window a sequence model trains on: all of its targets, from the 08:00 cutoff to the end of the
+    forecast day, lie from the first training day every model shares to `last`, so it learns from the same days as every
+    other model. The history before the first training day is read, as every model's lags are."""
+    history = longest_history if history is None else history
+    starts = windows(index, last=last, history=history)
+    return starts[index[starts - gap_steps] >= pd.Timestamp(first_training_day)]
+
+
+def sort_quantiles(forecasts):
+    """The one sorting step every model's forecasts go through: the 10%, 50% and 90% forecasts (the last axis) put in
+    order, so they never cross."""
+    return np.sort(forecasts, axis=-1)
+
+
 def day_windows(index, first=None, last=None):
     """Windows that start at UK midnight on days with 48 half hours, the forecasts the live job makes (clock change days are skipped)."""
     local = index.tz_localize("UTC").tz_convert("Europe/London")
@@ -63,10 +79,13 @@ def day_windows(index, first=None, last=None):
     return starts[midnight[starts]]
 
 
-def arrays(df, starts, history=history_steps):
+def arrays(df, starts, history=history_steps, steps=horizon):
+    """For each window: the `history` half hours of demand up to the 08:00 cutoff, then the weather and calendar inputs
+    and the actual demand for the last `steps` half hours up to the end of the forecast day (the 48 of the forecast day,
+    or steps_ahead for everything from the cutoff)."""
     if len(starts) and starts.min() < gap_steps + history:
         raise ValueError(f"a window starts before {history // 48} days of history are available")
     demand = df["demand"].to_numpy(dtype=np.float32)
-    ahead = starts[:, None] + np.arange(horizon)
+    ahead = starts[:, None] + np.arange(horizon - steps, horizon)
     past = demand[starts[:, None] + np.arange(-gap_steps - history, -gap_steps)]
     return past, covariate_matrix(df)[ahead], demand[ahead]

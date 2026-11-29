@@ -1,55 +1,23 @@
 """Save what PatchTST does inside for every test day, for the dashboard's "Inside the Transformer" page: the week of
 demand it reads, how RevIN rescales that week, and how much each of tomorrow's 48 half hours attends to each of the 27
-patches of the week through the cross attention head. The deployed dashboard has no PyTorch, so this is worked out once
-here and saved to two tables:
+patches of the week through the cross attention head. Built for the earlier PatchTST: it needs rebuilding for the
+published PatchTST, which has no cross attention head (see walkthrough). The deployed dashboard has no PyTorch, so this
+is worked out once here and saved to two tables:
 - transformer_inputs: one row per test day, with the week of demand it read and the RevIN mean, spread and weights
 - transformer_attention: one row per forecast half hour, with its attention over the 27 patches (adding up to 1)
 Run after src/train_patchtst.py, which saves the model this reads:
     python src/walkthrough.py"""
 from pathlib import Path
 
-import numpy as np
-import pandas as pd
-import torch
-
-from forecast_windows import gap_steps, history_steps, horizon
-
 model_path = Path("models") / "patchtst.pt"
 
 
 def walkthrough(model, df, starts):
-    """The inputs and the cross attention of `model` for the forecast days starting at `starts`."""
-    net = model.net
-    if net.pooling != "attention":
-        raise SystemExit("the walkthrough needs the cross attention head, train PatchTST with pooling attention")
-    history, future, _ = model.tensors(df, starts)
-    net.keep_attention = True
-    weights, means, stds = [], [], []
-    with torch.no_grad():
-        for h, f in zip(history.split(256), future.split(256)):
-            net(h, f)
-            weights.append(net.attention)  # averaged over the heads, shape (days, 48, patches)
-            _, mean, std = net.normalise(h)
-            means.append(mean[:, 0])
-            stds.append(std[:, 0])
-    net.keep_attention = False
-    weights = torch.cat(weights).numpy()
-
-    day_start = df.index[starts]
-    inputs = pd.DataFrame(history.numpy(), index=pd.Index(day_start, name="timestamp"),
-                          columns=[f"d{i:03d}" for i in range(history_steps)])
-    inputs.insert(0, "history_start", df.index[starts - gap_steps - history_steps])
-    inputs.insert(1, "mean", torch.cat(means).numpy())
-    inputs.insert(2, "std", torch.cat(stds).numpy())
-    inputs.insert(3, "revin_weight", float(net.revin.weight.detach()))
-    inputs.insert(4, "revin_bias", float(net.revin.bias.detach()))
-    inputs.insert(5, "patch_len", net.patch_len)
-    inputs.insert(6, "stride", net.stride)
-
-    times = df.index[(np.asarray(starts)[:, None] + np.arange(horizon)).ravel()]
-    attention = pd.DataFrame(weights.reshape(-1, weights.shape[-1]), index=pd.Index(times, name="timestamp"),
-                             columns=[f"p{i:02d}" for i in range(weights.shape[-1])])
-    return inputs, attention
+    """The inputs and the cross attention of `model` for the forecast days starting at `starts`. The page was built for
+    the earlier PatchTST's cross attention head, which the published PatchTST doesn't have: it's rebuilt for the
+    official model's own attention (between the patches of the history) once its final model is trained."""
+    raise SystemExit("the walkthrough was built for the earlier PatchTST's cross attention head, which the published "
+                     "PatchTST doesn't have; rebuild it for the official model's attention once its final model exists")
 
 
 if __name__ == "__main__":

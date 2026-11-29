@@ -4,7 +4,7 @@ MW on each validation year (each year forecast by a model trained only on the da
 epochs), averaged over both years and the seeds. It chooses nothing: every PatchTST setting is chosen by
 src/tune_patchtst.py, as every model's are by its own tuning. Results go to the transformer_ablation table (one row per
 setting, value and starting point) and to the MLflow experiment demand-patchtst-ablation. The test year is never used.
-    python src/ablation.py pooling flatten mean attention --tuned"""
+    python src/ablation.py patch_len 8 16 32 --tuned"""
 import argparse
 
 import pandas as pd
@@ -73,7 +73,7 @@ def merge(old, new):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("setting", nargs="?", help="the PatchTST setting to vary, e.g. pooling")
+    parser.add_argument("setting", nargs="?", help="the PatchTST setting to vary, e.g. patch_len")
     parser.add_argument("values", nargs="*", help="the values to try")
     parser.add_argument("--seeds", nargs="+", type=int, default=seeds,
                         help="train once per seed and average (default 42 1 2 3 4)")
@@ -83,7 +83,7 @@ if __name__ == "__main__":
     from patchtst import defaults
 
     if args.setting not in defaults or not args.values:
-        raise SystemExit(f"give a setting and its values, e.g. pooling flatten mean attention; settings: {sorted(defaults)}")
+        raise SystemExit(f"give a setting and its values, e.g. patch_len 8 16 32; settings: {sorted(defaults)}")
 
     df = load_table("features")
     base = base_settings(args.tuned)

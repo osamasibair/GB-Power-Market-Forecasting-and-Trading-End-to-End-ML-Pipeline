@@ -41,8 +41,51 @@ def two_years(df):
 @pytest.mark.parametrize("name", ["lightgbm", "xgboost"])
 def test_the_first_trial_is_exactly_the_default_settings(name):
     assert suggest(name, optuna.trial.FixedTrial(defaults[name])) == defaults[name]
-    model = make_model(name, defaults[name], 0.5)
-    assert model.get_params()["n_estimators"] == 500 and model.get_params()["learning_rate"] == 0.05
+
+
+
+def test_lightgbms_defaults_are_the_librarys_own():
+    import lightgbm as lgb
+
+    library = lgb.LGBMRegressor().get_params()
+    assert defaults["lightgbm"] == {name: library[name] for name in defaults["lightgbm"]}
+
+
+# XGBoost's own defaults, read from a model it trained with none set. Run as a separate Python: on macOS, training
+# XGBoost in a process that has loaded PyTorch crashes (each brings its own OpenMP library), and this test module loads
+# PyTorch through test_patchtst, so even a process pool would load it again
+read_xgboost_defaults = """
+import json
+import numpy as np
+import xgboost as xgb
+from xgboost.sklearn import DEFAULT_N_ESTIMATORS
+trained = xgb.XGBRegressor(n_estimators=1).fit(np.array([[0.0], [1.0]]), np.array([0.0, 1.0]))
+config = json.loads(trained.get_booster().save_config())["learner"]["gradient_booster"]["tree_train_param"]
+names = ("eta", "max_depth", "min_child_weight", "subsample", "colsample_bytree", "lambda")
+print(json.dumps({"n_estimators": DEFAULT_N_ESTIMATORS, **{name: float(config[name]) for name in names}}))
+"""
+
+
+def test_xgboosts_defaults_are_the_librarys_own():
+    import json
+    import subprocess
+    import sys
+
+    run = subprocess.run([sys.executable, "-c", read_xgboost_defaults], capture_output=True, text=True, check=True)
+    library = json.loads(run.stdout.strip().splitlines()[-1])
+    names = {"n_estimators": "n_estimators", "learning_rate": "eta", "max_depth": "max_depth",
+             "min_child_weight": "min_child_weight", "subsample": "subsample", "colsample_bytree": "colsample_bytree",
+             "reg_lambda": "lambda"}
+    for ours, theirs in names.items():
+        assert defaults["xgboost"][ours] == pytest.approx(library[theirs]), ours
+
+
+@pytest.mark.parametrize("name", ["lightgbm", "xgboost"])
+def test_every_default_lies_inside_its_search_range(name):
+    trial = optuna.create_study().ask()
+    suggest(name, trial)
+    for setting, d in trial.distributions.items():
+        assert d.low <= defaults[name][setting] <= d.high, setting
 
 
 def test_both_models_are_quantile_models():
@@ -82,8 +125,8 @@ def test_both_models_get_every_weather_and_calendar_input_plus_their_lags():
 
 
 def test_each_model_and_lookback_has_its_own_study():
-    assert study_name("lightgbm", 7) == "lightgbm_7d_wide2_4w"
-    assert study_name("xgboost", 28) == "xgboost_28d_wide2_4w"
+    assert study_name("lightgbm", 7) == "lightgbm_7d_published_4w"
+    assert study_name("xgboost", 28) == "xgboost_28d_published_4w"
     assert study_name("lightgbm", 28) != study_name("lightgbm", 28, sampler_seed=1)
 
 
@@ -119,18 +162,19 @@ def test_tuned_forecasts_average_the_seeds_and_the_range_contains_the_forecast(n
 
 
 @pytest.mark.parametrize("name", ["lightgbm", "xgboost"])
-def test_the_ranges_reach_past_where_the_first_search_found_its_best_settings(name):
+def test_the_ranges_start_two_steps_either_side_of_the_librarys_defaults(name):
     trial = optuna.create_study().ask()
     suggest(name, trial)
     ranges = {key: (d.low, d.high) for key, d in trial.distributions.items()}
-    assert ranges["n_estimators"] == (100, 5000) and ranges["colsample_bytree"] == (0.2, 1.0)
-    assert ranges["learning_rate"] == ((0.005, 0.5) if name == "lightgbm" else (0.005, 1.0))
-    assert ranges["reg_lambda"] == (0.0, 10.0)
+    assert ranges["n_estimators"] == (20, 500)  # 100: 50, 20 below, 200, 500 above
+    assert ranges["subsample"] == (0.2, 1.0) and ranges["colsample_bytree"] == (0.2, 1.0)  # 1 is their limit
     if name == "lightgbm":
-        assert ranges["num_leaves"] == (2, 255) and ranges["min_child_samples"] == (5, 1000)
+        assert ranges["learning_rate"] == (0.02, 0.5) and ranges["num_leaves"] == (10, 100)
+        assert ranges["min_child_samples"] == (5, 100) and ranges["reg_lambda"] == (0.0, 5.0)
     else:
-        assert ranges["max_depth"] == (1, 12) and ranges["min_child_weight"] == (0.01, 100.0)
-    assert all(low <= defaults[name][key] <= high for key, (low, high) in ranges.items())
+        assert ranges["learning_rate"] == (0.1, 1.0) and ranges["max_depth"] == (4, 8)
+        assert ranges["min_child_weight"] == (0.2, 5.0) and ranges["reg_lambda"] == (0.2, 5.0)
+    assert not trial.distributions["reg_lambda"].log  # both L2 penalties searched the same way
 
 
 def test_the_best_trials_are_chosen_by_their_loss_averaged_over_every_seed():
@@ -169,3 +213,19 @@ def test_xgboosts_learning_rate_at_one_is_its_limit_and_lightgbms_top_is_still_a
     lgb = {"learning_rate": optuna.distributions.FloatDistribution(0.005, 0.5, log=True)}
     assert edge_settings({"learning_rate": 0.78}, xgb, natural_ends) == []
     assert edge_settings({"learning_rate": 0.45}, lgb, natural_ends) == [("learning_rate", 0.45, "high")]
+
+
+@pytest.mark.parametrize("name", ["lightgbm", "xgboost"])
+def test_every_range_is_where_the_starting_rule_puts_it(name):
+    from validation import starting_range
+
+    trial = optuna.create_study().ask()
+    suggest(name, trial)
+    kinds = {"max_depth": "count"}
+    limits = {"subsample": (None, 1.0), "colsample_bytree": (None, 1.0), "learning_rate": (None, 1.0 if name == "xgboost" else None)}
+    # a default of 0 (LightGBM's L2) runs to the top the same setting gets in the other model of the pair (XGBoost)
+    pair_high = {"reg_lambda": starting_range(defaults["xgboost"]["reg_lambda"], "number")[1]}
+    for setting, d in trial.distributions.items():
+        low, high = starting_range(defaults[name][setting], kinds.get(setting, "number"),
+                                   *limits.get(setting, (None, None)), pair_high=pair_high.get(setting))
+        assert (d.low, d.high) == pytest.approx((low, high)), setting

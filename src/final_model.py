@@ -1,8 +1,11 @@
 """Steps 5 to 9, the same for every tuned model: train the chosen settings with each of the five seeds, once on the data
 up to the calibration year (to forecast it) and once on the data up to the test year (to forecast that); average the
 seeds' 10%, 50% and 90% forecasts; calibrate the 80% range on the calibration year (never past the median); and add the
-result to transformer_forecasts and transformer_calibration as <model>_tuned. The ten training runs are split across the
-workers like every other step (src/parallel.py). Doesn't import PyTorch, so the boosting models can use it."""
+result to transformer_forecasts and transformer_calibration as <model>_tuned. Every model with settings to choose also
+gets a default version, the same steps with its published defaults and its step 1 lookback, saved as <model>_default.
+The test year's coverage is reported before calibration (the model's own 10-90% range) as well as after. The ten
+training runs are split across the workers like every other step (src/parallel.py). Doesn't import PyTorch, so the
+boosting models can use it."""
 import base64
 import io
 import zlib
@@ -37,8 +40,9 @@ def seed_runs(train_and_forecast, seeds, board=None, tag="", worker=0, workers=1
 def combine(key, calibration_runs, test_runs, actual_calibration, actual_test):
     """The seeds' forecasts averaged, with the 80% range calibrated on the calibration year (conformal: widened or
     narrowed until 80% of the actual demand falls inside it), never past the median, for both years; the share of the
-    calibration year inside the range before and after calibrating; and each seed's test MAPE, to show the spread
-    between seeds."""
+    calibration year inside the range before and after calibrating; the share of the test year inside the model's own
+    range before calibrating (the raw coverage, reported for every model); and each seed's test MAPE, to show the
+    spread between seeds."""
     from evaluate import metrics
     from train_patchtst import conformal_adjustment
 
@@ -49,13 +53,14 @@ def combine(key, calibration_runs, test_runs, actual_calibration, actual_test):
         return {key: forecast[:, 1], f"{key}_low": np.minimum(forecast[:, 0] - adjustment, forecast[:, 1]),
                 f"{key}_high": np.maximum(forecast[:, 2] + adjustment, forecast[:, 1])}
 
-    def inside(low, high):
-        return float(((actual_calibration >= low) & (actual_calibration <= high)).mean() * 100)
+    def inside(low, high, actual=actual_calibration):
+        return float(((actual >= low) & (actual <= high)).mean() * 100)
 
     calibration = interval(early)
     return {"calibration": calibration, "forecasts": interval(final), "adjustment": adjustment,
             "calibration_coverage_before": inside(early[:, 0], early[:, 2]),
             "calibration_coverage": inside(calibration[f"{key}_low"], calibration[f"{key}_high"]),
+            "test_coverage_before": inside(final[:, 0], final[:, 2], actual_test),
             "seed_mapes": [float(metrics(actual_test, run[:, 1])["mape"]) for run in test_runs]}
 
 
@@ -81,12 +86,18 @@ def save(key, result):
                 lock.execute(text("SELECT pg_advisory_unlock(424242)"))
     m = scored(forecasts_table, [key])[key]
     spread, adjustment = result["seed_mapes"], result["adjustment"]
-    print(f"5. trained with {len(spread)} seeds, each up to the calibration year and up to the test year")
-    print(f"6. seeds averaged: test MAPE {m['mape']:.2f}% (single seeds {np.mean(spread):.2f}% ± "
-          f"{np.std(spread, ddof=1):.2f})")
+    if len(spread) > 1:
+        print(f"5. trained with {len(spread)} seeds, each up to the calibration year and up to the test year")
+        print(f"6. seeds averaged: test MAPE {m['mape']:.2f}% (single seeds {np.mean(spread):.2f}% ± "
+              f"{np.std(spread, ddof=1):.2f})")
+    else:
+        print("5. trained once up to the calibration year and once up to the test year (no randomness in these "
+              "settings, so every seed gives the same model)")
+        print(f"6. test MAPE {m['mape']:.2f}%")
     print(f"7. 80% range calibrated on the calibration year: {result['calibration_coverage_before']:.1f}% inside "
           f"before, {'widened' if adjustment >= 0 else 'narrowed'} by {abs(adjustment):.0f} MW at each end, "
           f"{result['calibration_coverage']:.1f}% inside after (never past the median)")
-    print(f"8. applied to the test year: coverage {m['coverage']:.1f}%, width {m['width']:.0f} MW")
+    print(f"8. applied to the test year: coverage {m['coverage']:.1f}% ({result['test_coverage_before']:.1f}% inside "
+          f"the model's own range before calibration), width {m['width']:.0f} MW")
     print(f"9. saved as {key} in transformer_forecasts and transformer_calibration")
     return m

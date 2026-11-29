@@ -22,7 +22,7 @@ def make_features(days=40):
 
 def test_influence_has_one_row_per_forecast_half_hour_and_one_column_per_past_value():
     df = make_features()
-    model = PatchTSTForecaster(max_epochs=1, d_model=16, hidden=32).fit(df, windows(df.index, stride=16))
+    model = PatchTSTForecaster(epochs=1, d_model=16, heads=4, d_ff=32, batch_size=64).fit(df, windows(df.index, stride=4))
     grads = influence(df, model, day_windows(df.index)[-3:])
     assert grads.shape == (horizon, history_steps)
     assert (grads >= 0).all() and grads.sum() > 0

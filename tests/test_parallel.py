@@ -98,3 +98,23 @@ def test_kept_files_come_back_from_the_board(tmp_path):
     path.write_text('{"a": 1}\n')
     keep_file(board, path)
     assert Board(tmp_path / "board.db", "anything").files() == {str(path): '{"a": 1}\n'}
+
+
+def test_the_defaults_are_the_first_trial_whichever_worker_reaches_the_search_first(tmp_path):
+    from parallel import Board, start_with
+
+    url = f"sqlite:///{tmp_path / 'shared.db'}"
+    board = Board(tmp_path / "shared.db", "m")
+    study = optuna.create_study(storage=url, study_name="s")
+    done = []
+
+    def worker_1_waits(seconds):  # worker 1 gets there first and waits until worker 0 has queued the defaults
+        assert not done
+        start_with(study, board, {"x": 0.5}, worker=0, workers=2)
+        done.append(True)
+
+    start_with(study, board, {"x": 0.5}, worker=1, workers=2, wait=worker_1_waits)
+    study.optimize(lambda trial: trial.suggest_float("x", 0, 1), n_trials=2)
+    assert study.trials[0].params == {"x": 0.5}
+    start_with(study, board, {"x": 0.5}, worker=0, workers=2)  # started again: not queued twice
+    assert len([t for t in study.trials if t.params == {"x": 0.5}]) == 1

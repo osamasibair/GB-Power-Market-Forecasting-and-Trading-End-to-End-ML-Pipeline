@@ -39,6 +39,40 @@ def best_so_far(values, checkpoints=(20, 40, 60, 80, 100)):
     return [(n, min(values[:n])) for n in checkpoints if n <= len(values)]
 
 
+def scale_step(value, steps):
+    """`value` moved `steps` places along the 1-2-5 scale (... 0.1, 0.2, 0.5, 1, 2, 5 ...), up for positive steps and
+    down for negative: the spacing of every range of numbers, both where it starts and when it's widened. A value
+    between two marks (31, 0.3) counts its first step to the next mark."""
+    marks = sorted(m * 10.0 ** k for k in range(-9, 10) for m in (1, 2, 5))
+    if steps > 0:
+        return [m for m in marks if m > value * (1 + 1e-9)][steps - 1]
+    return [m for m in marks if m < value * (1 - 1e-9)][::-1][-steps - 1]
+
+
+def starting_range(default, kind, low_limit=None, high_limit=None, steps=2, pair_high=None):
+    """Where a setting's search range starts, the same rule for every model: `steps` (two) steps either side of its
+    published default, in the setting's own spacing, stopping at its natural limits. `kind` is "doubling" for sizes that
+    double (patch length, d_model, heads, batch size), "count" for whole numbers that go up in ones (layers, tree depth),
+    or "number" for everything else (the 1-2-5 scale). A number whose default is 0 has no steps on that scale, so it
+    runs from 0 to `pair_high`: the top the same setting gets in the other model of its pair (LightGBM's L2 takes
+    XGBoost's). Returns (low, high)."""
+    if kind == "number" and default == 0:
+        if pair_high is None:
+            raise ValueError("a default of 0 needs the top of the same setting in the other model of its pair")
+        return 0.0, pair_high
+    if kind == "doubling":
+        low, high = default / 2 ** steps, default * 2 ** steps
+    elif kind == "count":
+        low, high = default - steps, default + steps
+    else:
+        low, high = scale_step(default, -steps), scale_step(default, steps)
+    if low_limit is not None:
+        low = max(low, low_limit)
+    if high_limit is not None:
+        high = min(high, high_limit)
+    return low, high
+
+
 def edge_settings(params, distributions, natural=None, margin=0.1):
     """The rule every model's search follows, applied the same way to each: the best settings `params` that lie in the
     outer `margin` (10%) of their search range, measured on the scale searched (log or linear), or at the first or last
@@ -75,20 +109,20 @@ def edge_settings(params, distributions, natural=None, margin=0.1):
 
 
 def patchtst_years(df, settings, target="demand"):
-    """Train PatchTST with settings once for each validation year, on the data before it, for exactly its number of
-    epochs (a setting, chosen by tuning like the boosting models' number of trees): nothing is chosen by looking at the
-    year being scored. For each year: the pinball loss in MW on that year (the score every PatchTST choice is made by),
-    the median forecast's MAPE, the number of epochs and the model's size."""
+    """Train PatchTST with settings once for each validation year, on the windows from the first training day to the
+    year (forecast_windows.training_windows), for exactly its number of epochs (a setting, chosen by tuning like the
+    boosting models' number of trees): nothing is chosen by looking at the year being scored. For each year: the pinball
+    loss in MW on that year (the score every PatchTST choice is made by), the median forecast's MAPE, the number of
+    epochs and the model's size. Raises patchtst.CannotRun for settings that can't run here."""
     from evaluate import metrics
-    from forecast_windows import first_training_day, longest_history, windows
+    from forecast_windows import longest_history, training_windows
     from patchtst import PatchTSTForecaster, quantiles
 
     results = []
     for start, end in folds:
         days = day_windows(df.index, start, end)
         model = PatchTSTForecaster(**settings)
-        train = windows(df.index, first=first_training_day, last=start, stride=model.settings["train_stride"],
-                        history=longest_history)
+        train = training_windows(df.index, last=start, history=longest_history)
         model.fit(df, train, epochs=model.settings["epochs"])
         predicted = model.predict(df, days)
         actual = df[target].to_numpy()[days[:, None] + np.arange(horizon)]
