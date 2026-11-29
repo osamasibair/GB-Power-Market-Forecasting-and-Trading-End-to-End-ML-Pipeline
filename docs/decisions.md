@@ -1,8 +1,7 @@
 # Decision log
 
-**Status: draft for approval.** Written before any more test-year scores come in. Nothing listed under "runs still to
-come" runs until this entry is approved. Every later decision gets its own dated entry below the last one; earlier
-entries are never edited.
+**Status: approved on 29 November 2026,** before any more test-year scores came in. Every later decision gets its own
+dated entry below the last one; earlier entries are never edited.
 
 ---
 
