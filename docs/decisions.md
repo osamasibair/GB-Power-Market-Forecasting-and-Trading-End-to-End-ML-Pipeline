@@ -271,3 +271,15 @@ test-influenced choices were remade on validation data.
 
   The test-year scores this search printed in steps 5–9 were seen. They aren't used: only the rerun's final models
   count.
+
+---
+
+## 29 November 2026 (late afternoon): how PatchTST runs on the rented GPUs
+
+- **Hardware:** 4 rented RTX 4090s (24 GB each), one worker per GPU, each with the whole GPU's memory
+  (`PATCHTST_GPU_SHARE=1`). Whether settings fit is decided against the same 24 GB on every worker, and every fit sets
+  aside memory for the largest training set, so it doesn't depend on which year is being trained.
+- **Speed fix:** the training data is kept on the GPU for the whole of training, instead of each batch being copied from
+  the CPU, which took over half of every training step. The batches, their order and the results are unchanged.
+- **Timing on one 4090:** about 0.02–0.05 s per batch depending on the lookback. That puts the full PatchTST run at about
+  45–85 GPU hours, about 11–21 hours on the 4 GPUs.
