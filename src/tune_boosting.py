@@ -65,32 +65,46 @@ defaults = {
 lag_base = ["demand_lag_recent", "demand_lag_336", "demand_roll_96"]
 
 
+# each model's search ranges: where the starting rule puts them (validation.starting_range, see suggest), then every
+# widening by the rule (validation.edge_settings), one step past the end its best setting reached, each listed in
+# docs/decisions.md. After the first search (published_4w): both models' trees (500 to 1000), LightGBM's leaves (10 to
+# 5) and XGBoost's depth (4 to 3)
+ranges = {
+    "lightgbm": {"n_estimators": (20, 1000), "learning_rate": (0.02, 0.5), "num_leaves": (5, 100),
+                 "min_child_samples": (5, 100), "subsample": (0.2, 1.0), "colsample_bytree": (0.2, 1.0),
+                 "reg_lambda": (0.0, 5.0)},
+    "xgboost": {"n_estimators": (20, 1000), "learning_rate": (0.1, 1.0), "max_depth": (3, 8),
+                "min_child_weight": (0.2, 5.0), "subsample": (0.2, 1.0), "colsample_bytree": (0.2, 1.0),
+                "reg_lambda": (0.2, 5.0)},
+}
+widened = {"lightgbm": {"n_estimators": (20, 500), "num_leaves": (10, 100)},  # each widened setting's starting range
+           "xgboost": {"n_estimators": (20, 500), "max_depth": (4, 8)}}
+
+
 def suggest(name, trial):
-    """The settings to try in this trial: each library's own settings, each starting two steps either side of its
+    """The settings to try in this trial: each library's own settings. Each range started two steps either side of its
     published default, by the rule every model's ranges start from (validation.starting_range): two steps on the 1-2-5
     scale for numbers (searched on the log scale), the default +-2 for tree depth, stopping at a setting's natural limit.
     A default of 0 has no steps on that scale, so it runs from 0 to the top the same setting gets in the other model of
     its pair: LightGBM's L2 runs to XGBoost's top (5). Both L2 penalties are searched on a linear scale, so they're
-    searched the same way. Then the rule every model's search
-    follows (validation.edge_settings): a range whose best setting comes out in its outer 10% is widened and that
-    model's search rerun, so each model's best version lies inside what is searched."""
+    searched the same way. Then the rule every model's search follows (validation.edge_settings): a range whose best
+    setting comes out in its outer 10% is widened by one step and that model's search rerun (ranges), so each model's
+    best version lies inside what is searched."""
+    r = ranges[name]
     common = {
-        "n_estimators": trial.suggest_int("n_estimators", 20, 500, log=True),
-        "learning_rate": trial.suggest_float("learning_rate", *((0.02, 0.5) if name == "lightgbm" else (0.1, 1.0)),
-                                             log=True),
+        "n_estimators": trial.suggest_int("n_estimators", *r["n_estimators"], log=True),
+        "learning_rate": trial.suggest_float("learning_rate", *r["learning_rate"], log=True),
     }
     if name == "lightgbm":
-        size = {"num_leaves": trial.suggest_int("num_leaves", 10, 100, log=True),
-                "min_child_samples": trial.suggest_int("min_child_samples", 5, 100, log=True)}
-        l2 = (0.0, 5.0)
+        size = {"num_leaves": trial.suggest_int("num_leaves", *r["num_leaves"], log=True),
+                "min_child_samples": trial.suggest_int("min_child_samples", *r["min_child_samples"], log=True)}
     else:
-        size = {"max_depth": trial.suggest_int("max_depth", 4, 8),
-                "min_child_weight": trial.suggest_float("min_child_weight", 0.2, 5.0, log=True)}
-        l2 = (0.2, 5.0)
+        size = {"max_depth": trial.suggest_int("max_depth", *r["max_depth"]),
+                "min_child_weight": trial.suggest_float("min_child_weight", *r["min_child_weight"], log=True)}
     return {**common, **size,
-            "subsample": trial.suggest_float("subsample", 0.2, 1.0, log=True),
-            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.2, 1.0, log=True),
-            "reg_lambda": trial.suggest_float("reg_lambda", *l2)}
+            "subsample": trial.suggest_float("subsample", *r["subsample"], log=True),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", *r["colsample_bytree"], log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", *r["reg_lambda"])}
 
 
 def make_model(name, settings, quantile, seed=42):
@@ -179,8 +193,8 @@ def compare(name, settings, options, years, board=None, tag="", worker=0, worker
 
 # each model's study is named after the last time its search changed; "published": a new study for both when their
 # defaults became the libraries' own (100 trees, learning rates of 0.1 and 0.3), after wide2_4w started from 500 trees
-# and 0.05
-search_round = {"lightgbm": "published_4w", "xgboost": "published_4w"}
+# and 0.05; "published_wide1": the first widening of those ranges
+search_round = {"lightgbm": "published_wide1_4w", "xgboost": "published_wide1_4w"}
 # ends of a range that can't go further, so a best setting there isn't a reason to widen: no L2 penalty is the least,
 # rows and columns can't be sampled above all of them, and XGBoost's learning rate can't go above 1 (its documented
 # range is 0 to 1; LightGBM's has no top, so its 0.5 is still an edge)

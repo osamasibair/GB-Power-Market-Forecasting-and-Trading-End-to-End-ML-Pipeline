@@ -17,10 +17,12 @@ from tune_boosting import (
     defaults,
     lag_columns,
     make_model,
+    ranges,
     seeds_for,
     study_name,
     suggest,
     tuned_forecasts,
+    widened,
 )
 from validation import before, fold_rows
 
@@ -125,8 +127,8 @@ def test_both_models_get_every_weather_and_calendar_input_plus_their_lags():
 
 
 def test_each_model_and_lookback_has_its_own_study():
-    assert study_name("lightgbm", 7) == "lightgbm_7d_published_4w"
-    assert study_name("xgboost", 28) == "xgboost_28d_published_4w"
+    assert study_name("lightgbm", 7) == "lightgbm_7d_published_wide1_4w"
+    assert study_name("xgboost", 28) == "xgboost_28d_published_wide1_4w"
     assert study_name("lightgbm", 28) != study_name("lightgbm", 28, sampler_seed=1)
 
 
@@ -166,6 +168,7 @@ def test_the_ranges_start_two_steps_either_side_of_the_librarys_defaults(name):
     trial = optuna.create_study().ask()
     suggest(name, trial)
     ranges = {key: (d.low, d.high) for key, d in trial.distributions.items()}
+    ranges.update(widened[name])  # as they started, before any widening
     assert ranges["n_estimators"] == (20, 500)  # 100: 50, 20 below, 200, 500 above
     assert ranges["subsample"] == (0.2, 1.0) and ranges["colsample_bytree"] == (0.2, 1.0)  # 1 is their limit
     if name == "lightgbm":
@@ -228,4 +231,15 @@ def test_every_range_is_where_the_starting_rule_puts_it(name):
     for setting, d in trial.distributions.items():
         low, high = starting_range(defaults[name][setting], kinds.get(setting, "number"),
                                    *limits.get(setting, (None, None)), pair_high=pair_high.get(setting))
-        assert (d.low, d.high) == pytest.approx((low, high)), setting
+        start = widened[name].get(setting, (d.low, d.high))  # a widened setting's range before it was widened
+        assert start == pytest.approx((low, high)), setting
+
+
+def test_every_widening_is_one_step_past_the_end_the_first_search_reached():
+    from validation import scale_step
+
+    # the first search's best: both models' trees near 500 (high), LightGBM's leaves at 10 (low), XGBoost's depth at 4 (low)
+    assert ranges["lightgbm"]["n_estimators"] == (20, scale_step(500, 1)) == ranges["xgboost"]["n_estimators"]
+    assert ranges["lightgbm"]["num_leaves"] == (scale_step(10, -1), 100)
+    assert ranges["xgboost"]["max_depth"] == (4 - 1, 8)  # whole numbers: one step is 1
+    assert set(widened["lightgbm"]) == {"n_estimators", "num_leaves"} and set(widened["xgboost"]) == {"n_estimators", "max_depth"}

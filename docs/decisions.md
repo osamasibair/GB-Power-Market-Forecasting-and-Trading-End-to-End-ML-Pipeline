@@ -246,3 +246,28 @@ test-influenced choices were remade on validation data.
 1. LightGBM: all 9 steps, plus its default version (Mac).
 2. XGBoost: all 9 steps, plus its default version (Mac).
 3. PatchTST: all 9 steps, plus its default version (Kaggle), after a timing run (`src/speed_test.py`).
+
+---
+
+## 29 November 2026 (afternoon): starting ranges, compute, and the first boosting widening
+
+- **Starting ranges stay at two steps either side.** The PatchTST timing run showed that three steps, which would allow
+  up to 1,000 epochs, would make its search far slower.
+- **PatchTST runs on rented RTX 4090s, not Kaggle.** The timing run on Kaggle's T4s put the full PatchTST run at about
+  100–310 T4 GPU hours, against a quota of about 30 hours a week. Only the hardware changes; the design is unchanged.
+- **LightGBM and XGBoost, first search (`published_4w`).** Both finished all 9 steps and their default versions. The
+  best settings at an edge were:
+  - both models' number of trees, near the top of 20–500 (LightGBM 424, XGBoost 474);
+  - LightGBM's leaves, at the bottom of 10–100;
+  - XGBoost's depth, at the bottom of 4–8.
+
+  Widened by one step each, as the rule says, and both searches rerun from scratch (`published_wide1_4w`):
+
+  | Setting | Before | After |
+  |---|---|---|
+  | trees (both) | 20–500 | 20–1,000 |
+  | leaves, LightGBM | 10–100 | 5–100 |
+  | depth, XGBoost | 4–8 | 3–8 |
+
+  The test-year scores this search printed in steps 5–9 were seen. They aren't used: only the rerun's final models
+  count.

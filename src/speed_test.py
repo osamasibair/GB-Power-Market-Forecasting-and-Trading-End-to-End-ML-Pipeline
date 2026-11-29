@@ -39,6 +39,10 @@ if __name__ == "__main__":
     print("training windows (one every half hour): " + ", ".join(f"to {end} {len(windows[end]):,}" for end in ends))
     print(f"\n{'lookback':>9} {'s per batch':>12} {'step 1 share':>13} {'default version':>16} {'one trial':>10}")
     total = 0.0
+    try:  # the first training on a GPU includes its one-off start-up, so it's run once first and not timed
+        seconds(df, windows[ends[-1]], {"history_days": min(lookbacks)}, 5)
+    except CannotRun:
+        pass
     for days in lookbacks:
         settings = {"history_days": days}
         try:
