@@ -372,3 +372,16 @@ def test_an_input_that_never_changes_in_training_is_left_unscaled():
 
     christmas = list(names).index("is_christmas")
     assert model.input_std[christmas] == 1.0 and np.isfinite(model.input_std).all()
+
+
+def test_on_a_gpu_each_worker_gets_its_share_of_that_gpus_memory(monkeypatch):
+    import patchtst
+
+    calls = []
+    monkeypatch.setenv("PATCHTST_DEVICE", "cuda")
+    monkeypatch.setenv("PATCHTST_GPU_SHARE", "0.45")
+    monkeypatch.setattr(patchtst.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(patchtst.torch.cuda, "set_per_process_memory_fraction",
+                        lambda fraction, device: calls.append((fraction, device)))
+    assert patchtst.device().type == "cuda"
+    assert calls == [(0.45, 0)]  # torch needs the GPU's number, not just "cuda"

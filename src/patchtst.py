@@ -74,7 +74,8 @@ def device():
     is moved back to the CPU after training, so saved models and the live job don't depend on where it was trained."""
     where = torch.device(os.environ.get("PATCHTST_DEVICE", "cpu"))
     if where.type == "cuda":
-        torch.cuda.set_per_process_memory_fraction(float(os.environ.get("PATCHTST_GPU_SHARE", "1")), where)
+        index = where.index if where.index is not None else torch.cuda.current_device()
+        torch.cuda.set_per_process_memory_fraction(float(os.environ.get("PATCHTST_GPU_SHARE", "1")), index)
     return where
 
 
