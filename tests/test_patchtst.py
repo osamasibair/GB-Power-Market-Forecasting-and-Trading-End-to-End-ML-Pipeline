@@ -385,3 +385,13 @@ def test_on_a_gpu_each_worker_gets_its_share_of_that_gpus_memory(monkeypatch):
                         lambda fraction, device: calls.append((fraction, device)))
     assert patchtst.device().type == "cuda"
     assert calls == [(0.45, 0)]  # torch needs the GPU's number, not just "cuda"
+
+
+def test_on_a_gpu_the_reserve_makes_every_training_set_take_as_much_memory_as_the_largest():
+    df = make_features(days=120)
+    model = PatchTSTForecaster(history_days=7)
+    small = (torch.zeros(10, 336), torch.zeros(10, steps_ahead, 16), torch.zeros(10, steps_ahead))
+    assert model._reserve(df, torch.device("cpu"), small) is None  # nothing set aside on a CPU
+    largest = len(training_windows(df.index, last=df.index.max() + pd.Timedelta(minutes=30), history=longest_history))
+    per_window = (336 + steps_ahead * 16 + steps_ahead) * 4
+    assert largest * per_window - sum(t.numel() * 4 for t in small) > 0

@@ -31,6 +31,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import torch
 from torch import nn
 
@@ -39,9 +40,11 @@ from forecast_windows import (
     covariate_columns,
     gap_steps,
     horizon,
+    longest_history,
     lookbacks,
     sort_quantiles,
     steps_ahead,
+    training_windows,
 )
 
 official_path = Path(__file__).resolve().parent / "patchtst_official"
@@ -176,8 +179,23 @@ class PatchTSTForecaster:
         self.net.to("cpu").eval()
         return self
 
+    def _reserve(self, df, where, tensors):
+        """On a GPU, memory set aside so that the training data and this reserve always take as much as the largest
+        training set this data allows (every window up to its end), so whether settings fit in the memory doesn't depend
+        on which year is being trained for. None on a CPU."""
+        if where.type != "cuda":
+            return None
+        largest = len(training_windows(df.index, last=df.index.max() + pd.Timedelta(minutes=30), history=longest_history))
+        per_window = sum(t[0].numel() * t.element_size() for t in tensors)
+        used = sum(t.numel() * t.element_size() for t in tensors)
+        return torch.empty(max(largest * per_window - used, 0), dtype=torch.uint8, device=where)
+
     def _train(self, history, future, actual, where, epochs, steps_per_epoch, valid, df, verbose, callback):
         s, net = self.settings, self.net.to(where)
+        # the training data is kept on the training device: copying each batch from the CPU took over half of every
+        # training step on a GPU. Only the speed changes: the batches and the results are the same
+        history, future, actual = history.to(where), future.to(where), actual.to(where)
+        reserved = self._reserve(df, where, (history, future, actual))  # noqa: F841 (held until training ends)
         optimiser = torch.optim.Adam(net.parameters(), lr=s["learning_rate"])
         schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer=optimiser, steps_per_epoch=steps_per_epoch,
                                                        pct_start=official["pct_start"], epochs=epochs,
@@ -187,11 +205,10 @@ class PatchTSTForecaster:
         losses = []
         for epoch in range(1, epochs + 1):
             net.train()
-            order = torch.randperm(len(history), generator=generator)[:steps_per_epoch * s["batch_size"]]
+            order = torch.randperm(len(history), generator=generator)[:steps_per_epoch * s["batch_size"]].to(where)
             for batch in order.split(s["batch_size"]):
                 optimiser.zero_grad()
-                loss = pinball_loss(net(history[batch].to(where), future[batch].to(where)), actual[batch].to(where),
-                                    scale)
+                loss = pinball_loss(net(history[batch], future[batch]), actual[batch], scale)
                 loss.backward()
                 optimiser.step()
                 schedule.step()
