@@ -305,3 +305,12 @@ Widened by one step each, as the rule says, and both searches rerun from scratch
 | depth, XGBoost | 3–8 | 2–8 |
 
 The test-year scores this search printed were seen. They aren't used: only the final rerun's models count.
+
+---
+
+## 30 November 2026: the third boosting widening
+
+LightGBM and XGBoost, third search (`published_wide2_4w`): both finished all 9 steps and their default versions. The
+only best settings at an edge were both models' number of trees, near the top of 20–2,000 (LightGBM 1,963, XGBoost
+1,673). Widened by one step, as the rule says, from 20–2,000 to 20–5,000 for both, and both searches rerun from scratch
+(`published_wide3_4w`). The test-year scores this search printed were seen and aren't used.

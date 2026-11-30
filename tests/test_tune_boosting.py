@@ -127,8 +127,8 @@ def test_both_models_get_every_weather_and_calendar_input_plus_their_lags():
 
 
 def test_each_model_and_lookback_has_its_own_study():
-    assert study_name("lightgbm", 7) == "lightgbm_7d_published_wide2_4w"
-    assert study_name("xgboost", 28) == "xgboost_28d_published_wide2_4w"
+    assert study_name("lightgbm", 7) == "lightgbm_7d_published_wide3_4w"
+    assert study_name("xgboost", 28) == "xgboost_28d_published_wide3_4w"
     assert study_name("lightgbm", 28) != study_name("lightgbm", 28, sampler_seed=1)
 
 
@@ -239,9 +239,10 @@ def test_every_widening_is_one_step_past_the_end_each_search_reached():
     from validation import scale_step
 
     # first search: trees near 500 (both, high), LightGBM's leaves at 10 and XGBoost's depth at 4 (low); second: trees
-    # near 1000 (both, high), LightGBM's leaves at 5 (low) and L2 near 5 (high), XGBoost's depth at 3 (low)
-    trees = (20, scale_step(scale_step(500, 1), 1))
-    assert ranges["lightgbm"]["n_estimators"] == trees == ranges["xgboost"]["n_estimators"] == (20, 2000)
+    # near 1000 (both, high), LightGBM's leaves at 5 (low) and L2 near 5 (high), XGBoost's depth at 3 (low); third:
+    # trees near 2000 (both, high)
+    trees = (20, scale_step(scale_step(scale_step(500, 1), 1), 1))
+    assert ranges["lightgbm"]["n_estimators"] == trees == ranges["xgboost"]["n_estimators"] == (20, 5000)
     assert ranges["lightgbm"]["num_leaves"] == (scale_step(scale_step(10, -1), -1), 100) == (2, 100)
     assert ranges["lightgbm"]["reg_lambda"] == (0.0, scale_step(5, 1)) == (0.0, 10.0)
     assert ranges["xgboost"]["max_depth"] == (4 - 2, 8)  # whole numbers: one step is 1, twice
