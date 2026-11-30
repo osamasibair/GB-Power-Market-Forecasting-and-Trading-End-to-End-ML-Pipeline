@@ -352,3 +352,15 @@ def test_the_day_ahead_weather_changes_only_the_weather_inputs_of_the_forecast()
     changed = ~np.isclose(plain.numpy(), warmer.numpy()).all(axis=(0, 1))
     assert [names[i] for i in np.flatnonzero(changed)] == ["temperature_2m", "hdd"]
     assert not np.allclose(model.predict(df, days), model.predict(df, days, hot))
+
+
+def test_a_seed_always_gives_the_same_model_whether_it_runs_alone_or_after_another():
+    df = make_features(days=40)
+    train, test = windows(df.index, stride=8)[:-60], day_windows(df.index)[-3:]
+
+    def run(seed):
+        return PatchTSTForecaster(epochs=2, layers=1, seed=seed, **small).fit(df, train).predict(df, test)
+
+    alone, again = run(1), run(1)
+    run(42)
+    assert np.array_equal(alone, again) and np.array_equal(alone, run(1))

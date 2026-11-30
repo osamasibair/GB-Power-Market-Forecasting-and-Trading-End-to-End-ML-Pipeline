@@ -234,8 +234,9 @@ Set `ANTHROPIC_API_KEY` to also write the daily Claude briefing. Without it, `li
 ```
 **Model comparison** Every model at its published defaults, treated the same way (`docs/decisions.md`). The deep and
 foundation models need PyTorch, which the deployed API doesn't use, so it's kept out of `requirements.txt` and the
-Docker image. PatchTST, TiDE, fine-tuned Chronos-2 and the own PatchTST (with its tuning) train on a GPU from an exported
-file (`notebooks/kaggle_gpu_models.ipynb`, `notebooks/kaggle_tide.ipynb` and `notebooks/kaggle_own_patchtst.ipynb`):
+Docker image. The GPU models train from an exported file: PatchTST and the own PatchTST (with its tuning) on Kaggle
+(`notebooks/kaggle_gpu_models.ipynb`), fine-tuned Chronos-2 and TiDE on rented RTX 4090s, one seed per machine
+(`docs/runpod.md`):
 
 ```bash
 pip install -r requirements-research.txt
@@ -245,12 +246,12 @@ python src/ridge.py                        # ridge regression on LightGBM's feat
 python src/gpu_files.py --export data/gpu_input.csv.gz   # the inputs for the GPU models (three files)
 # on the GPU: PatchTST, Chronos-2, TiDE and the own PatchTST from the exported files, then back here:
 python src/train_patchtst.py --import data/patchtst_runs.csv.gz
-python src/chronos2.py --import data/chronos2_runs.csv.gz
-python src/tide.py --import data/tide_runs.csv.gz
-python src/own_patchtst.py --import data/own_patchtst_runs.csv.gz   # the Inside the Transformer model (outside the comparison)
-python src/walkthrough.py                  # its attention and inputs for the page (needs models/own_patchtst_seed42.pt)
+python src/chronos2.py --import data/chronos2_runs_42.csv.gz data/chronos2_runs_1.csv.gz data/chronos2_runs_2.csv.gz
+python src/tide.py --import data/tide_runs_42.csv.gz data/tide_runs_1.csv.gz data/tide_runs_2.csv.gz
+python src/own_patchtst.py --import data/own_patchtst_runs.csv.gz   # the own PatchTST at its defaults (outside the comparison)
 python experiments/tuning/tune_lightgbm.py   # the tuning experiments (outside the comparison)
 python experiments/tuning/tune_patchtst.py --import data/own_patchtst_tuned_runs.csv.gz --study data/optuna_own_patchtst.db
+python src/walkthrough.py                  # the tuned own PatchTST's attention and inputs for Inside the Transformer (needs models/own_patchtst_tuned_seed42.pt)
 python src/ensemble.py                     # every blend of every model, chosen on the calibration year
 python src/significance.py                 # Diebold-Mariano, bootstrap intervals and the model confidence set
 python src/neso.py                         # NESO's own day-ahead forecast as a benchmark
@@ -355,15 +356,15 @@ flowchart LR
 | PatchTST | `src/patchtst.py`, `src/patchtst_official/`, `src/forecast_windows.py` | The official PatchTST at its published settings, with the official training loop and early stopping, and the forecast windows and training days every model shares |
 | Model comparison | `src/train_patchtst.py`, `src/comparison.py`, `src/gpu_files.py` | Scores the baseline, LightGBM and PatchTST on the same test days with three seeds averaged and the same calibration, and runs the GPU models from an exported file |
 | Transformer figures | `src/plot_patchtst.py` | Draws a forecast week, the learning curve and the attribution heatmap into `docs/` |
-| Own PatchTST | `src/own_patchtst.py` | This project's own PatchTST implementation, with a cross attention head, at its own defaults, trained on the same days, seeds and calibration as every model; outside the comparison |
-| Transformer walkthrough | `src/walkthrough.py` | Saves the own PatchTST's inputs, RevIN scaling and cross attention for every test day for the dashboard's Inside the Transformer page, and its influence figure |
-| Tuning experiments | `experiments/tuning/` | LightGBM and the own PatchTST tuned with 40 Optuna trials each on the calibration year; outside the comparison |
-| TiDE | `src/tide.py`, `src/tide_official/`, `notebooks/kaggle_tide.ipynb` | Google's official TiDE at its published settings, with the official training loop, on TensorFlow 2.10.1 |
+| Own PatchTST | `src/own_patchtst.py` | This project's own PatchTST implementation, with a cross attention head, trained on the same days, seeds and calibration as every model; outside the comparison. Its tuned version is the Inside the Transformer page's model |
+| Transformer walkthrough | `src/walkthrough.py` | Saves the tuned own PatchTST's inputs, RevIN scaling and cross attention for every test day for the dashboard's Inside the Transformer page, and its influence figure |
+| Tuning experiments | `experiments/tuning/` | LightGBM and the own PatchTST tuned with 40 Optuna trials each, scored on the four quarters before the calibration year (rolling origin); outside the comparison |
+| TiDE | `src/tide.py`, `src/tide_official/`, `docs/runpod.md` (or `notebooks/kaggle_tide.ipynb`) | Google's official TiDE at its published settings, with the official training loop, on TensorFlow 2.10.1 |
 | Blends | `src/ensemble.py` | Every blend of every model in steps of 5%, the best on the calibration year kept |
 | Day-ahead weather | `src/day_ahead.py` | The GB-wide weather forecast as known at each 08:00 cutoff, for rescoring every model without retraining |
 | Significance and NESO | `src/significance.py`, `src/neso.py` | Diebold-Mariano tests, bootstrap intervals and the model confidence set, and NESO's own day-ahead forecast as a benchmark |
 | Ridge baseline | `src/ridge.py` | A ridge regression on LightGBM's features, at scikit-learn's default penalty, with a conformal 80% range |
-| Chronos-2 | `src/chronos2.py`, `notebooks/kaggle_gpu_models.ipynb` | Forecasts with Chronos 2 zero shot (with and without weather and calendar) and fine tuned at the library defaults, run on a GPU from an exported file |
+| Chronos-2 | `src/chronos2.py`, `docs/runpod.md` | Forecasts with Chronos 2 zero shot (with and without weather and calendar) and fine tuned at the library defaults, run on a GPU from an exported file |
 | Retrain | `src/retrain.py` | Checks a newly trained model against the baseline on the latest 8 weeks, then retrains the demand and interval models on all data and recalibrates the intervals |
 | Price features | `src/price_features.py` | Adds wind, solar, net demand and price lag features |
 | Price model | `src/train_price.py` | Selects features on a validation year, trains LightGBM and compares it with two baselines |

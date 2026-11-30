@@ -19,6 +19,11 @@ gap_steps = 32
 horizon = 48
 steps_ahead = gap_steps + horizon  # from the 08:00 cutoff to the end of the forecast day: what sequence models forecast
 seeds = (42, 1, 2)  # every model that trains is trained with each and its forecasts averaged
+# where the tuning experiments (experiments/tuning/) score their settings: the four quarters of the year before the
+# calibration year, each forecast by a model trained on the training days before it (rolling origin), so the
+# calibration year only calibrates the ranges and the test year only tests
+tuning_folds = (("2023-09-01", "2023-12-01"), ("2023-12-01", "2024-03-01"), ("2024-03-01", "2024-06-01"),
+                ("2024-06-01", "2024-09-01"))
 weather = ["temperature_2m", "shortwave_radiation", "hdd", "wind_speed_10m", "relative_humidity_2m", "cloud_cover",
            "temperature_24h", "temperature_72h"]  # GB-wide (src/gb_weather.py), every model's weather inputs
 covariates = weather + ["is_holiday", "is_christmas"]

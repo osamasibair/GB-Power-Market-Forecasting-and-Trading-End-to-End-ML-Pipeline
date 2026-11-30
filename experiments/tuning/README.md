@@ -5,14 +5,20 @@ use every model at its published defaults (`docs/decisions.md`). Both run on the
 weather, the same training days, calibration year and test year), and their tuned settings are trained and scored the
 same way as the default versions: three seeds, both weathers, the same conformal calibration.
 
-- `tune_lightgbm.py`: LightGBM, 40 Optuna trials (number of trees, learning rate, leaves, minimum rows per leaf, row and
-  column sampling, L2 penalty), scored on the calibration year only, starting from its library defaults (the
-  comparison's LightGBM). Runs on the Mac in about 20 to 40 minutes. Results: the `lightgbm_tuned_forecasts` table and
-  `docs/lightgbm_tuning.png`.
+Both choose the same way: settings are scored on four periods, the quarters of the year before the calibration year
+(September 2023 to August 2024). For each, the trial is trained exactly as the chosen settings are trained afterwards,
+on the training days before it, and scored by the mean pinball loss (MW) of its 10%, 50% and 90% forecasts; its score
+is the average over the four (rolling origin). The calibration year only calibrates the ranges and the test year is
+never used to choose anything.
+
+- `tune_lightgbm.py`: LightGBM, 40 Optuna trials (number of trees, learning rate, leaves, minimum rows per leaf, row
+  and column sampling, L2 penalty), starting from its library defaults (the comparison's LightGBM). Runs on the Mac in
+  about 1.5 to 4 hours. Results: the `lightgbm_tuned_forecasts` table and `docs/lightgbm_tuning.png`.
 - `tune_patchtst.py`: this project's own PatchTST implementation (`src/own_patchtst.py`, with its cross attention
-  head), 40 Optuna trials (learning rate, weight decay, dropout, model size, layers, patch length, batch size, lags) on
-  the calibration year with median pruning, starting from its own defaults (the Inside the Transformer page's model).
-  Needs a GPU, so it runs from the exported file (`notebooks/kaggle_own_patchtst.ipynb`). Results: the
+  head, fixed by design), 40 Optuna trials (learning rate, weight decay, dropout, model size, layers, patch length,
+  batch size, lags) with median pruning, starting from its own defaults. The tuned version is the Inside the
+  Transformer page's model.
+  Needs a GPU, so it runs from the exported file (`notebooks/kaggle_gpu_models.ipynb`). Results: the
   `own_patchtst_tuned_forecasts` table and `docs/patchtst_tuning.png`.
 
 ```bash

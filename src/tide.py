@@ -25,7 +25,10 @@ again on all of them for the epochs that run chose.
 
 Needs TensorFlow: the official code pins 2.10.1, run in its own environment (notebooks/kaggle_gpu_models.ipynb):
     python src/tide.py --from-file gpu_input.csv.gz --to-file tide_runs.csv.gz     # on the machine with TensorFlow
-    python src/tide.py --import tide_runs.csv.gz                                    # here"""
+    python src/tide.py --import tide_runs.csv.gz                                    # here
+Or one machine per seed, at the same time (a seed gives the same model wherever it runs):
+    python src/tide.py --from-file gpu_input.csv.gz --seeds 42 --to-file tide_runs_42.csv.gz   # and 1, 2 elsewhere
+    python src/tide.py --import tide_runs_42.csv.gz tide_runs_1.csv.gz tide_runs_2.csv.gz"""
 import argparse
 import os
 import sys
@@ -72,6 +75,10 @@ def official():
     # TensorFlow's graph optimiser fuses a layer's bias and the residual add into one kernel that some CPU builds
     # don't have (2.10.1 and 2.21 alike); turning that one rewrite off changes only the speed, not the results
     tf.config.optimizer.set_experimental_options({"remapping": False})
+    # on newer GPUs (RTX 30xx/40xx, A100) TensorFlow does its matrix maths in the lower-precision TensorFloat-32 by
+    # default; that's the hardware, not TiDE, so it's turned off and TiDE calculates in full precision on any machine,
+    # as the other models do
+    tf.config.experimental.enable_tensor_float_32_execution(False)
     loaded = []
     for name in ("models", "time_features"):
         key = f"tide_official_{name}"
@@ -189,8 +196,10 @@ class TiDEForecaster:
         from tensorflow import keras
 
         s = self.settings
-        np.random.seed(s["seed"])
-        tf.random.set_seed(s["seed"])
+        # the official code seeds NumPy and TensorFlow; Keras also draws from Python's own generator (its dropout
+        # layers' seeds), which it leaves unseeded, so the same seed gave a different model each run. Seeding all
+        # three makes a seed always give the same model, as it does for every other model here
+        keras.utils.set_random_seed(s["seed"])
         starts = np.asarray(starts)
         if (starts < gap_steps + history).any():
             raise ValueError(f"a window starts before {history} half hours of history are available")
@@ -279,9 +288,10 @@ def fit_published(df, last, verbose=False, **settings):
     return final
 
 
-def tide_runs(df, calib_days, test_days, calibration_start, split_date, weather=None, verbose=True):
+def tide_runs(df, calib_days, test_days, calibration_start, split_date, weather=None, verbose=True, run_seeds=seeds):
     """Each seed's TiDE forecasts for the calibration days (trained before them) and the test days (trained before the
-    test year), with each weather: {weather: (calib runs, test runs)}."""
+    test year), with each weather: {weather: (calib runs, test runs)}. `run_seeds` (all by default) lets each machine
+    train some of the seeds: a seed gives the same model wherever and with whatever else it runs."""
     from comparison import day_ahead_values
 
     values = {"archive": (None, None)}
@@ -289,7 +299,7 @@ def tide_runs(df, calib_days, test_days, calibration_start, split_date, weather=
         values["day_ahead"] = (day_ahead_values(df, calib_days, weather, "calibration days"),
                                day_ahead_values(df, test_days, weather, "test days"))
     runs = {name: ([], []) for name in values}
-    for seed in seeds:
+    for seed in run_seeds:
         started = time.perf_counter()
         print(f"tide seed {seed}: training on the days before {calibration_start}")
         early = fit_published(df, calibration_start, verbose=verbose, seed=seed)
@@ -306,14 +316,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--from-file", metavar="FILE", help="on the machine with TensorFlow: train from src/gpu_files.py's export")
     parser.add_argument("--to-file", metavar="FILE", default="tide_runs.csv.gz", help="where --from-file saves the forecasts")
-    parser.add_argument("--import", dest="import_file", metavar="FILE", help="add TiDE forecasts made on another machine")
+    parser.add_argument("--import", dest="import_files", nargs="+", metavar="FILE",
+                        help="add TiDE forecasts made on other machines (every seed's file together)")
+    parser.add_argument("--seeds", nargs="+", type=int, help=f"with --from-file: train only these seeds (default all: {list(seeds)})")
     parser.add_argument("--time-epoch", action="store_true", help="with --from-file: time one epoch, then stop")
     args = parser.parse_args()
 
     if args.from_file:
         from comparison import check_training_days
-        from gpu_files import load, runs_frame
+        from gpu_files import load, parse_seeds, runs_frame
 
+        run_seeds = parse_seeds(args.seeds)
         df, calib_days, test_days, calibration_start, split_date, weather = load(args.from_file)
         check_training_days(df.index, calibration_start)
         if args.time_epoch:
@@ -321,19 +334,21 @@ if __name__ == "__main__":
             began = time.perf_counter()
             TiDEForecaster().fit(df, starts, stop_after=1)
             raise SystemExit(f"one epoch over {len(starts):,} windows took {time.perf_counter() - began:.0f}s")
-        runs = tide_runs(df, calib_days, test_days, calibration_start, split_date, weather)
-        pd.concat([runs_frame(df.index, calib_days, test_days, *pair, seeds, name) for name, pair in runs.items()]
+        runs = tide_runs(df, calib_days, test_days, calibration_start, split_date, weather, run_seeds=run_seeds)
+        pd.concat([runs_frame(df.index, calib_days, test_days, *pair, run_seeds, name) for name, pair in runs.items()]
                   ).to_csv(args.to_file)
-        raise SystemExit(f"saved {args.to_file}, import it with --import {args.to_file}")
+        raise SystemExit(f"saved {args.to_file} (seeds {run_seeds}), import it with --import and every seed's file")
 
-    if not args.import_file:
+    if not args.import_files:
         raise SystemExit("TiDE runs where TensorFlow is installed: --from-file there, then --import here")
     from comparison import column, print_scores, scored
     from db import load_table
-    from gpu_files import read_all
+    from gpu_files import check_seeds, read_all, read_files
     from train_patchtst import save_runs
 
     calib_index, test_index = load_table("transformer_calibration").index, load_table("transformer_forecasts").index
-    save_runs("tide", read_all(args.import_file, calib_index, test_index))
+    frame = read_files(args.import_files)
+    check_seeds(frame, seeds)
+    save_runs("tide", read_all(frame, calib_index, test_index))
     print_scores(scored(load_table("transformer_forecasts"), [column(m, w) for w in ("archive", "day_ahead")
                                                               for m in ("baseline", "lightgbm", "patchtst", "tide")]))

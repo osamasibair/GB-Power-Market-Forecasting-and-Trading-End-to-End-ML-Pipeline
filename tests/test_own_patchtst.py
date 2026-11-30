@@ -126,3 +126,23 @@ def test_runs_give_every_seed_with_each_weather_and_the_day_ahead_weather_change
     assert calib.shape == (3, len(calib_days), horizon, 3) and test.shape == (3, len(test_days), horizon, 3)
     assert not np.allclose(runs["day_ahead"][1], test)
     assert sorted(p.name for p in tmp_path.iterdir()) == [f"own_patchtst_seed{s}.pt" for s in sorted((42, 1, 2))]
+
+
+def test_a_seed_gives_the_same_model_after_another_seed_has_run():
+    df = make_features(days=30)
+    starts, test = day_windows(df.index)[:-2], day_windows(df.index)[-2:]
+    alone = PatchTSTForecaster(max_epochs=1, seed=1, **small).fit(df, starts).predict(df, test)
+    PatchTSTForecaster(max_epochs=1, seed=42, **small).fit(df, starts)
+    assert np.array_equal(alone, PatchTSTForecaster(max_epochs=1, seed=1, **small).fit(df, starts).predict(df, test))
+
+
+def test_an_input_never_seen_changing_in_training_stays_on_its_own_scale():
+    df = make_features(start="2024-02-01", days=40)  # no Christmas in the training days
+    starts = day_windows(df.index)
+    model = PatchTSTForecaster(max_epochs=1, **small).fit(df, starts)
+    christmas = names.index("is_christmas")
+    assert model.cov_std[christmas] == 1.0 and model.cov_mean[christmas] == 0.0
+    shown = df.copy()
+    shown["is_christmas"] = 1
+    _, future, _ = model.tensors(shown, starts[-1:])
+    assert np.allclose(future[..., christmas].numpy(), 1.0)

@@ -167,3 +167,46 @@ def test_the_day_ahead_weather_reaches_the_forecast():
     assert np.allclose(future[0].numpy()[tide.date_count + names.index("temperature_2m")], 30.0)
     _, plain, _, _ = model.window(days[0], series)
     assert np.allclose(future[0].numpy()[:tide.date_count], plain[0].numpy()[:tide.date_count])  # date features unchanged
+
+
+def test_a_seed_always_gives_the_same_model_whether_it_runs_alone_or_after_another():
+    df = make_features(days=60)
+    starts = day_windows(df.index)
+    starts = starts[starts >= gap_steps + tide.history]
+    train, test = starts[:-3], starts[-3:]
+    alone = tide.TiDEForecaster(seed=1, **small).fit(df, train, stop_after=2).predict(df, test)
+    again = tide.TiDEForecaster(seed=1, **small).fit(df, train, stop_after=2).predict(df, test)
+    tide.TiDEForecaster(seed=42, **small).fit(df, train, stop_after=2)
+    after = tide.TiDEForecaster(seed=1, **small).fit(df, train, stop_after=2).predict(df, test)
+    assert np.array_equal(alone, again) and np.array_equal(alone, after)
+
+
+def test_tensorflow_calculates_in_full_precision():
+    import tensorflow as tf
+
+    tide.official()
+    assert not tf.config.experimental.tensor_float_32_execution_enabled()
+
+
+def test_one_machine_per_seed_gives_the_same_forecasts_as_one_machine_for_all(tmp_path, monkeypatch):
+    from gpu_files import read_all, read_files, runs_frame
+
+    for name, value in {"train_epochs": 1, **small}.items():
+        monkeypatch.setitem(tide.defaults, name, value)
+    df = make_features(start="2023-01-08", days=50)
+    calib_days = day_windows(df.index, "2023-02-14", "2023-02-20")
+    test_days = day_windows(df.index, "2023-02-20")
+
+    def run(run_seeds, path):
+        runs = tide.tide_runs(df, calib_days, test_days, "2023-02-14", "2023-02-20", verbose=False, run_seeds=run_seeds)
+        pd.concat([runs_frame(df.index, calib_days, test_days, *pair, run_seeds, w) for w, pair in runs.items()]
+                  ).to_csv(path)
+        return path
+
+    seeds = tide.seeds
+    together = read_files([run(list(seeds), tmp_path / "all.csv")])
+    split = read_files([run([seed], tmp_path / f"seed{seed}.csv") for seed in seeds])
+    times = [df.index[(d[:, None] + np.arange(horizon)).ravel()] for d in (calib_days, test_days)]
+    for (a_calib, a_test), (b_calib, b_test) in zip(read_all(together, *times).values(), read_all(split, *times).values()):
+        assert np.array_equal(a_calib.mean(axis=0), b_calib.mean(axis=0))
+        assert np.array_equal(a_test.mean(axis=0), b_test.mean(axis=0))

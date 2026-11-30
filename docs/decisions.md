@@ -72,12 +72,20 @@ Every model in the project, in the comparison or not, trains on the same data (t
 training days, with three seeds, both weathers and the same calibration.
 
 - **The tuning experiments** (experiments/tuning/): LightGBM and this project's own PatchTST implementation, each
-  searched with 40 Optuna trials on the calibration year, starting from their defaults. Reported in their own README
+  searched with 40 Optuna trials, starting from their defaults. Reported in their own README
   section, not in the comparison or the headlines. The earlier version, on London weather, is at the git tag
   `own-patchtst-and-tuning` (commit ca8e3df).
 - **The Inside the Transformer page** walks through this project's own PatchTST implementation (src/own_patchtst.py)
-  at its own default settings, labelled as such: its cross attention head shows where each of tomorrow's half hours
-  looks, which the official model can't. The comparison, the blends and the live system use the official PatchTST.
+  in its tuned version, labelled as such: its cross attention head, fixed by design, shows where each of tomorrow's
+  half hours looks, which the official model can't, and its other settings are chosen by the tuning experiment. The head was first kept after it scored best on the test year, in the earlier setup; it is now
+  fixed for what it shows, not chosen by any score. The comparison, the blends and the live system use the official
+  PatchTST.
+- **Both tuning experiments choose the same way:** settings are scored on four periods, the quarters of the year
+  before the calibration year (September 2023 to August 2024, forecast_windows.tuning_folds). For each, the trial is
+  trained exactly as the chosen settings are trained afterwards, on the training days before it, and scored by the
+  mean pinball loss (MW) of its 10%, 50% and 90% forecasts; its score is the average over the four (rolling origin),
+  so a setting has to hold across seasons. Early stopping uses the last quarter of each period's training days. The
+  calibration year only calibrates the ranges and the test year is never used to choose anything.
 
 ## Not in this comparison
 

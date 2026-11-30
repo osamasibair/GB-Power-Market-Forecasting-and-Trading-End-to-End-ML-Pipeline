@@ -25,6 +25,10 @@ so it runs on another machine (such as a Kaggle notebook) from the file src/gpu_
     python src/chronos2.py --from-file gpu_input.csv.gz --to-file chronos2_runs.csv.gz      # on the GPU: every version
     python src/chronos2.py --from-file gpu_input.csv.gz --to-file chronos2_runs.csv.gz --steps 5   # a quick check first
     python src/chronos2.py --import chronos2_runs.csv.gz                                     # here
+or one machine per seed, at the same time (a seed gives the same model wherever it runs; the zero shot versions run
+on seed 42's machine):
+    python src/chronos2.py --from-file gpu_input.csv.gz --seeds 42 --to-file chronos2_runs_42.csv.gz   # and 1, 2
+    python src/chronos2.py --import chronos2_runs_42.csv.gz chronos2_runs_1.csv.gz chronos2_runs_2.csv.gz
 or, with a GPU here, straight from the database:
     python src/chronos2.py"""
 import argparse
@@ -121,16 +125,22 @@ def accumulation(micro_tasks):
 def fine_tune(pipeline, demand, cov, grid, end, seed, output_dir, micro_tasks=2, steps=None):
     """A fine tuned copy of `pipeline` at the library defaults, trained only on the training days before position
     `end`. Every covariate is marked as known in advance, as weather forecasts and the calendar are. `seed` sets which
-    training windows are sampled and the dropout. `steps` other than the default is only for a quick check."""
+    training windows are sampled and the dropout. `steps` other than the default is only for a quick check.
+
+    The library hands back the fine-tuned model still in training mode, and its forecasting doesn't switch that off,
+    so its dropout would stay on and every forecast would be randomly perturbed. It's set to evaluation mode, as the
+    downloaded model is and as every other model forecasts (it only turns dropout off; the training is unchanged)."""
     from chronos.chronos2.preprocess import from_list_of_dicts
 
     batch_size, accumulate = accumulation(micro_tasks)
     inputs = from_list_of_dicts(training_series(demand, cov, grid, end), prediction_length=steps_ahead,
                                 known_covariates_names=names)
-    return pipeline.fit(inputs, prediction_length=steps_ahead, num_steps=steps or defaults["num_steps"],
-                        learning_rate=defaults["learning_rate"], finetune_mode=defaults["finetune_mode"],
-                        batch_size=batch_size, gradient_accumulation_steps=accumulate, seed=seed,
-                        output_dir=str(output_dir))
+    tuned = pipeline.fit(inputs, prediction_length=steps_ahead, num_steps=steps or defaults["num_steps"],
+                         learning_rate=defaults["learning_rate"], finetune_mode=defaults["finetune_mode"],
+                         batch_size=batch_size, gradient_accumulation_steps=accumulate, seed=seed,
+                         output_dir=str(output_dir))
+    tuned.model.eval()
+    return tuned
 
 
 def load_pipeline(device):
@@ -141,12 +151,14 @@ def load_pipeline(device):
     return BaseChronosPipeline.from_pretrained(model_name, device_map=device, torch_dtype=torch.float32)
 
 
-def fine_tuned_runs(pretrained, demand, cov, grid, calib_positions, test_positions, values, micro_tasks=2, steps=None):
+def fine_tuned_runs(pretrained, demand, cov, grid, calib_positions, test_positions, values, micro_tasks=2, steps=None,
+                    run_seeds=seeds):
     """For each seed: fine tune twice, then forecast the calibration days with the model trained before them and the
     test days with the model trained on the training days before the test year, with each weather in `values`
-    ({weather: (calibration values, test values)}): {weather: ((seeds, days, 48, 3), (seeds, days, 48, 3))}."""
+    ({weather: (calibration values, test values)}): {weather: ((seeds, days, 48, 3), (seeds, days, 48, 3))}. `run_seeds`
+    (all by default) lets each machine fine-tune some of the seeds: a seed gives the same model wherever it runs."""
     runs = {name: ([], []) for name in values}
-    for seed in seeds:
+    for seed in run_seeds:
         started = time.perf_counter()
         print(f"fine-tuning with seed {seed} on the training days before the calibration year")
         early = fine_tune(pretrained, demand, cov, grid, calib_positions[0] - gap_steps, seed,
@@ -167,18 +179,21 @@ def fine_tuned_runs(pretrained, demand, cov, grid, calib_positions, test_positio
 
 
 def all_runs(pretrained, demand, cov, grid, calib_positions, test_positions, values, micro_tasks=2, steps=None,
-             finetune=True):
+             finetune=True, run_seeds=seeds, zero_shot=True):
     """Every version's calibration and test forecasts with each weather in `values`: {(version, weather): ((runs,
     days, 48, 3), (runs, days, 48, 3))}, one run for the zero shot versions (they have no randomness) and one per seed
-    for the fine-tuned one. The demand-only version reads no weather, so it's the same with either."""
+    in `run_seeds` for the fine-tuned one. The demand-only version reads no weather, so it's the same with either. With
+    one machine per seed, only one of them runs the zero shot versions (`zero_shot`)."""
     out = {}
     for key, (label, use_covariates, tuned) in versions.items():
         started = time.perf_counter()
         if tuned:
             if finetune:
                 for name, pair in fine_tuned_runs(pretrained, demand, cov, grid, calib_positions, test_positions,
-                                                  values, micro_tasks, steps).items():
+                                                  values, micro_tasks, steps, run_seeds).items():
                     out[key, name] = pair
+        elif not zero_shot:
+            continue
         else:
             for name, (calib_values, test_values) in values.items():
                 if use_covariates or name == "archive":
@@ -202,25 +217,28 @@ def weather_values(df, calib_days, test_days, weather):
     return values
 
 
-def runs_table(runs, grid, calib_positions, test_positions):
+def runs_table(runs, grid, calib_positions, test_positions, fine_tuned_seeds=seeds):
     """Every version's runs as one row per half hour, with its version, weather and seed."""
     from gpu_files import runs_frame
 
     parts = []
     for (key, name), (calib, test) in runs.items():
-        run_seeds = list(seeds) if versions[key][2] else [0]
+        run_seeds = list(fine_tuned_seeds) if versions[key][2] else [0]
         frame = runs_frame(grid, calib_positions, test_positions, calib, test, run_seeds, name)
         frame.insert(0, "version", key)
         parts.append(frame)
     return pd.concat(parts)
 
 
-def read_runs(path, calib_times, test_times):
-    """Every version's runs made on another machine, with each weather: {(version, weather): (calib, test)}, checked
-    against the half hours this machine expects."""
-    from gpu_files import read_all
+def read_runs(paths, calib_times, test_times):
+    """Every version's runs made on other machines (one file, or one per seed), with each weather: {(version, weather):
+    (calib, test)}, checked against the half hours this machine expects and for every seed of the fine-tuned version."""
+    from gpu_files import check_seeds, read_all, read_files
 
-    frame = pd.read_csv(path, index_col="timestamp", parse_dates=True)
+    frame = read_files([paths] if isinstance(paths, (str, Path)) else paths)
+    tuned = [key for key, (_, _, is_tuned) in versions.items() if is_tuned]
+    if frame["version"].isin(tuned).any():
+        check_seeds(frame[frame["version"].isin(tuned)], seeds)
     return {(key, name): pair for key, part in frame.groupby("version", sort=False)
             for name, pair in read_all(part.drop(columns="version"), calib_times, test_times).items()}
 
@@ -235,7 +253,11 @@ if __name__ == "__main__":
     parser.add_argument("--skip-finetune", action="store_true", help="only run the two zero shot versions")
     parser.add_argument("--from-file", metavar="FILE", help="on the GPU machine: run from src/gpu_files.py's export, no database needed")
     parser.add_argument("--to-file", metavar="FILE", default="chronos2_runs.csv.gz", help="where --from-file saves the forecasts")
-    parser.add_argument("--import", dest="import_file", metavar="FILE", help="add forecasts made on another machine")
+    parser.add_argument("--import", dest="import_files", nargs="+", metavar="FILE",
+                        help="add forecasts made on other machines (every seed's file together)")
+    parser.add_argument("--seeds", nargs="+", type=int,
+                        help=f"with --from-file: fine-tune only these seeds (default all: {list(seeds)}); the zero shot "
+                             f"versions run with seed {seeds[0]}")
     parser.add_argument("--time-steps", type=int, metavar="N",
                         help="with --from-file: time N fine-tuning steps at the defaults, print the estimate, then stop")
     args = parser.parse_args()
@@ -245,8 +267,9 @@ if __name__ == "__main__":
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     if args.from_file:
-        from gpu_files import load
+        from gpu_files import load, parse_seeds
 
+        run_seeds = parse_seeds(args.seeds)
         df, calib_days, test_days, _, _, weather = load(args.from_file)
         demand, cov, grid = regular_grid(df)
         calib_positions, test_positions = grid.get_indexer(df.index[calib_days]), grid.get_indexer(df.index[test_days])
@@ -259,13 +282,13 @@ if __name__ == "__main__":
                       args.micro_tasks, args.time_steps)
             per_step = (time.perf_counter() - began) / args.time_steps
             raise SystemExit(f"{per_step:.1f}s a step: about {per_step * defaults['num_steps'] / 3600:.1f} hours a "
-                             f"fine-tune, {per_step * defaults['num_steps'] * 2 * len(seeds) / 3600:.1f} for all "
-                             f"{2 * len(seeds)} (plus forecasting)")
+                             f"fine-tune, {per_step * defaults['num_steps'] * 2 * len(run_seeds) / 3600:.1f} for the "
+                             f"{2 * len(run_seeds)} of seeds {run_seeds} (plus forecasting)")
         values = weather_values(df, calib_days, test_days, weather)
         runs = all_runs(load_pipeline(device), demand, cov, grid, calib_positions, test_positions, values,
-                        args.micro_tasks, args.steps, not args.skip_finetune)
-        runs_table(runs, grid, calib_positions, test_positions).to_csv(args.to_file)
-        raise SystemExit(f"saved {args.to_file}, import it with --import {args.to_file}")
+                        args.micro_tasks, args.steps, not args.skip_finetune, run_seeds, zero_shot=seeds[0] in run_seeds)
+        runs_table(runs, grid, calib_positions, test_positions, run_seeds).to_csv(args.to_file)
+        raise SystemExit(f"saved {args.to_file} (seeds {run_seeds}), import it with --import and every seed's file")
 
     from comparison import (
         add_columns,
@@ -282,8 +305,8 @@ if __name__ == "__main__":
 
     df = load_table("features")
     calib_days, test_days = day_windows(df.index, calibration_start, split_date), day_windows(df.index, split_date)
-    if args.import_file:
-        runs = read_runs(args.import_file, df.index[rows(calib_days)], df.index[rows(test_days)])
+    if args.import_files:
+        runs = read_runs(args.import_files, df.index[rows(calib_days)], df.index[rows(test_days)])
     else:
         try:
             weather = load_table("day_ahead_weather")

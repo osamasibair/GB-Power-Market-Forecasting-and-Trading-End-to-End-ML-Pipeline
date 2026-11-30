@@ -92,6 +92,35 @@ def read_runs(source, calib_times, test_times, weather="archive"):
     return out
 
 
+def read_files(paths):
+    """Forecasts files made on one or more machines (for instance one seed each) as one table, refusing a run that is in
+    more than one of them."""
+    frame = pd.concat([pd.read_csv(path, index_col="timestamp", parse_dates=True) for path in paths])
+    keys = ["timestamp", *[name for name in ("version", "weather", "role", "seed") if name in frame]]
+    if frame.reset_index().duplicated(subset=keys).any():
+        raise SystemExit("the same run is in more than one file: import each seed's file once")
+    return frame
+
+
+def check_seeds(frame, expected):
+    """Stop unless the runs are exactly the `expected` seeds, so a model is never averaged over fewer seeds than the
+    others."""
+    found = sorted(int(seed) for seed in set(frame["seed"]))
+    if found != sorted(expected):
+        raise SystemExit(f"the files hold seeds {found}, not {sorted(expected)}: import every seed's file together")
+
+
+def parse_seeds(chosen):
+    """The seeds a run trains: all of forecast_windows.seeds by default, or those named (for one machine per seed)."""
+    from forecast_windows import seeds
+
+    chosen = list(seeds) if not chosen else chosen
+    unknown = sorted(set(chosen) - set(seeds))
+    if unknown or len(set(chosen)) != len(chosen):
+        raise SystemExit(f"--seeds must be some of {list(seeds)}, each once, not {chosen}")
+    return chosen
+
+
 def read_all(source, calib_times, test_times):
     """Every weather's runs in a forecasts file: {weather: (calib runs, test runs)}."""
     frame = source if isinstance(source, pd.DataFrame) else pd.read_csv(source, index_col="timestamp", parse_dates=True)

@@ -22,7 +22,8 @@ def to_london(index):
 def load():
     try:
         inputs, attention = load_table("transformer_inputs"), load_table("transformer_attention")
-        forecasts = load_table("own_patchtst_forecasts")
+        forecasts = load_table("own_patchtst_tuned_forecasts")
+        forecasts.columns = [c.replace("own_patchtst_tuned", "patchtst") for c in forecasts.columns]
     except ValueError:
         return None
     inputs = inputs.set_axis(to_london(inputs.index))
@@ -98,7 +99,8 @@ def heatmap(attention, patches):
     data = data.assign(forecast_time=data.index.strftime("%H:%M")).melt("forecast_time", var_name="patch", value_name="weight")
     data = data.merge(patches[["patch", "start", "end"]], on="patch")
     return alt.Chart(data).mark_rect().encode(
-        x=alt.X("patch:O", title="Patch of the past week (1 is the oldest, 27 ends at the 08:00 cutoff)", axis=alt.Axis(labelAngle=0)),
+        x=alt.X("patch:O", title=f"Patch of the past week (1 is the oldest, {len(patches)} ends at the 08:00 cutoff)",
+                axis=alt.Axis(labelAngle=0)),
         y=alt.Y("forecast_time:O", title="Forecast time tomorrow", axis=alt.Axis(values=[f"{h:02d}:00" for h in range(0, 24, 3)])),
         color=alt.Color("weight:Q", title="Attention", scale=alt.Scale(scheme="blues")),
         tooltip=["forecast_time:O", "patch:O", alt.Tooltip("start:T", title="from", format="%a %H:%M"),
@@ -142,7 +144,7 @@ st.info("This is this project's own implementation of PatchTST, with its own cro
 
 loaded = load()
 if loaded is None:
-    st.info("No walkthrough data yet. Run src/own_patchtst.py (or its --import), then src/walkthrough.py.")
+    st.info("No walkthrough data yet. Run experiments/tuning/tune_patchtst.py --import, then src/walkthrough.py.")
     st.stop()
 inputs, attention, forecasts = loaded
 
@@ -156,8 +158,9 @@ coverage_col.metric("In 80% range", f"{results['coverage']:.1f}%", "target 80%",
 width_col.metric("Average range width", f"{results['width']:,.0f} MW")
 st.caption(f"Over the {results['days']} test days (1 September 2025 to 31 August 2026)"
            + (", with the weather as known at 08:00 the day before, as the comparison's headline scores are" if headline.endswith("_dayahead") else "")
-           + ". At its own default settings, trained on the same days, with the same three seeds and calibration as every "
-           "model, but not part of the comparison, which compares the published models.")
+           + ". Its settings were tuned (40 Optuna trials, scored on the four quarters before the calibration year), with "
+           "the cross attention head fixed by design; it's trained on the same days, with the same three seeds and calibration as every model, but it isn't "
+           "part of the comparison, which compares the published models at their defaults.")
 
 days = list(inputs.index)
 default = next((i for i, d in enumerate(days) if d.date() == pd.Timestamp("2026-01-05").date()), 0)

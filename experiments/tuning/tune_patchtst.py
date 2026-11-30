@@ -1,14 +1,18 @@
 """Tuning experiment, outside the model comparison: this project's own PatchTST (src/own_patchtst.py) tuned with Optuna,
-40 trials (learning rate, weight decay, dropout, model size, layers, patch length, batch size and the same-time lags),
-chosen on the calibration year only, so the test year stays unseen. Each trial trains on the training days before the
-calibration year (the same days every model trains on), stops early on the calibration year and is scored by its best
-calibration-year loss; a trial worse than the median of earlier trials at the same epoch is stopped early (median
-pruning). The first trial is its own default settings, the Inside the Transformer page's model, so the gain from tuning
-is visible.
+40 trials (learning rate, weight decay, dropout, model size, layers, patch length, batch size and the same-time lags).
+The cross attention head is fixed by design, not searched: the Inside the Transformer page exists to show it. Settings
+are scored on four periods, the quarters of the year before the calibration year (forecast_windows.tuning_folds): for
+each, the trial is trained exactly as the chosen settings are trained afterwards (src/own_patchtst.py's fit_own), on
+the training days before it, stopping early on their last quarter, then again on all of them, and scored by the mean
+pinball loss (MW) of its 10%, 50% and 90% forecasts on the period's forecast days. A trial's score is the average over
+the four, the score LightGBM's tuning uses too. A trial whose average so far is worse than the median of earlier trials
+after the same number of periods is stopped early (median pruning). The calibration year only calibrates the ranges
+and the test year is never used to choose anything. The first trial is its own default settings, so the gain from
+tuning is visible.
 
-The winning settings are then trained exactly as the default one is (src/own_patchtst.py's own_runs): three seeds, early
-stopping on the last quarter of the training days, both weathers, the same calibration. The results go to the
-own_patchtst_tuned_forecasts table, apart from the comparison's tables.
+The winning settings are then trained exactly as the default one is (src/own_patchtst.py's own_runs): three seeds, both
+weathers, the same calibration. They are the Inside the Transformer page's model (src/walkthrough.py). The results go
+to the own_patchtst_tuned_forecasts table, apart from the comparison's tables.
 
 It needs a GPU, so it runs from src/gpu_files.py's export, with the study in a file so it can be stopped and resumed by
 running the same command again:
@@ -29,7 +33,7 @@ import optuna
 
 warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
 docs = Path("docs")
-study_name = "own-patchtst-gb-weather"
+study_name = "own-patchtst-gb-weather-folds"
 table = "own_patchtst_tuned_forecasts"
 search = ["learning_rate", "weight_decay", "dropout", "d_model", "layers", "hidden", "patch_len", "batch_size", "lags"]
 
@@ -55,28 +59,57 @@ def best_settings(trial):
     return {**trial.params, "stride": trial.params["patch_len"] // 2}
 
 
-def objective(trial, df, train_starts, calib_days, actual_calib):
-    from evaluate import metrics
-    from own_patchtst import PatchTSTForecaster
+def period_loss(forecasts, actual):
+    """The mean pinball loss (MW) of (half hours, 3) 10%, 50% and 90% forecasts."""
+    import numpy as np
 
-    def report(epoch, loss):
-        trial.report(loss, epoch)
+    from evaluate import quantile_loss
+    from own_patchtst import quantiles
+
+    return float(np.mean([quantile_loss(actual, forecasts[:, i], q) for i, q in enumerate(quantiles)]))
+
+
+def folds(df):
+    """For each tuning period: its start (training uses the days before it), its forecast days and their actual demand."""
+    from comparison import rows
+    from forecast_windows import day_windows, tuning_folds
+
+    out = []
+    for start, end in tuning_folds:
+        days = day_windows(df.index, start, end)
+        out.append((start, days, df["demand"].to_numpy()[rows(days)]))
+    return out
+
+
+def objective(trial, df, parts):
+    import numpy as np
+
+    from evaluate import metrics
+    from own_patchtst import fit_own
+
+    settings = suggest(trial)
+    started, losses, mapes, epochs = time.perf_counter(), [], [], []
+    for step, (start, days, actual) in enumerate(parts):
+        model = fit_own(df, start, **settings)
+        forecasts = model.predict(df, days).reshape(-1, 3)
+        losses.append(period_loss(forecasts, actual))
+        mapes.append(float(metrics(actual, forecasts[:, 1])["mape"]))
+        epochs.append(model.best_epochs)
+        trial.report(float(np.mean(losses)), step)
         if trial.should_prune():
             raise optuna.TrialPruned()
-
-    started = time.perf_counter()
-    model = PatchTSTForecaster(**suggest(trial)).fit(df, train_starts, valid=calib_days, callback=report)
-    median = model.predict(df, calib_days)[..., 1].ravel()
-    trial.set_user_attr("calibration_mape", float(metrics(actual_calib, median)["mape"]))
-    trial.set_user_attr("best_epoch", model.best_epochs)
-    print(f"trial {trial.number}: loss {min(model.valid_losses):.4f} ({time.perf_counter() - started:.0f}s)", flush=True)
-    return min(model.valid_losses)
+    trial.set_user_attr("fold_losses", losses)
+    trial.set_user_attr("mape", float(np.mean(mapes)))
+    trial.set_user_attr("best_epoch", float(np.mean(epochs)))
+    loss = float(np.mean(losses))
+    print(f"trial {trial.number}: loss over the periods {loss:.1f} MW ({time.perf_counter() - started:.0f}s)", flush=True)
+    return loss
 
 
 def describe(trial):
     p = trial.params
-    return (f"{trial.number:>5} {trial.value:>11.4f} {trial.user_attrs.get('calibration_mape', float('nan')):>6.2f}% "
-            f"{trial.user_attrs.get('best_epoch', 0):>6} {p['learning_rate']:>8.1e} {p['dropout']:>7.2f} {p['d_model']:>7} "
+    return (f"{trial.number:>5} {trial.value:>11.1f} {trial.user_attrs.get('mape', float('nan')):>6.2f}% "
+            f"{trial.user_attrs.get('best_epoch', 0):>6.1f} {p['learning_rate']:>8.1e} {p['dropout']:>7.2f} {p['d_model']:>7} "
             f"{p['layers']:>6} {p['hidden']:>6} {p['patch_len']:>5} {p['batch_size']:>5} {p['lags']:>4}")
 
 
@@ -86,7 +119,7 @@ def report_study(study):
         raise SystemExit("no finished trials yet")
     pruned = sum(t.state == optuna.trial.TrialState.PRUNED for t in study.trials)
     print(f"\n{len(done)} finished trials, {pruned} stopped early")
-    print(f"{'trial':>5} {'calib loss':>11} {'MAPE':>7} {'epoch':>6} {'lr':>8} {'dropout':>7} {'d_model':>7} "
+    print(f"{'trial':>5} {'loss MW':>11} {'MAPE':>7} {'epoch':>6} {'lr':>8} {'dropout':>7} {'d_model':>7} "
           f"{'layers':>6} {'hidden':>6} {'patch':>5} {'batch':>5} {'lags':>4}")
     if study.trials[0].state == optuna.trial.TrialState.COMPLETE:
         print(describe(study.trials[0]) + "   <- its own defaults")
@@ -110,24 +143,23 @@ if __name__ == "__main__":
     if args.from_file:
         import pandas as pd
 
-        from comparison import check_training_days, rows
-        from forecast_windows import seeds
+        from comparison import check_training_days
+        from forecast_windows import seeds, tuning_folds
         from gpu_files import load, runs_frame
-        from own_patchtst import defaults, own_runs, training_starts
+        from own_patchtst import defaults, own_runs
 
         df, calib_days, test_days, calibration_start, split_date, weather = load(args.from_file)
-        check_training_days(df.index, calibration_start)
-        actual_calib = df["demand"].to_numpy()[rows(calib_days)]
-        train_starts = training_starts(df.index, calibration_start)
+        check_training_days(df.index, tuning_folds[0][0])
+        parts = folds(df)
         study = optuna.create_study(
             study_name=study_name, storage=storage, load_if_exists=True, direction="minimize",
-            sampler=optuna.samplers.TPESampler(seed=42), pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=5))
+            sampler=optuna.samplers.TPESampler(seed=42), pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=1))
         if not study.trials:
             study.enqueue_trial({name: defaults[name] for name in search})
         finished = sum(t.state in (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED) for t in study.trials)
-        print(f"tuning on {len(train_starts):,} training windows, scored on {len(calib_days)} calibration days, "
+        print(f"tuning on {len(parts)} periods (" + ", ".join(f"{s} to {e}" for s, e in tuning_folds) + f"), "
               f"{finished} of {args.trials} trials done before")
-        study.optimize(lambda trial: objective(trial, df, train_starts, calib_days, actual_calib),
+        study.optimize(lambda trial: objective(trial, df, parts),
                        n_trials=max(args.trials - finished, 0), timeout=args.timeout * 60 if args.timeout else None)
         report_study(study)
         settings = best_settings(study.best_trial)

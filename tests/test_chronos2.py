@@ -108,7 +108,9 @@ def tiny_pipeline():
     config = Chronos2CoreConfig(d_model=32, d_kv=8, d_ff=64, num_layers=1, num_heads=4, chronos_config={
         "context_length": 512, "input_patch_size": 16, "input_patch_stride": 16, "output_patch_size": 16,
         "quantiles": levels, "use_reg_token": True, "use_arcsinh": True, "max_output_patches": 8})
-    return chronos.Chronos2Pipeline(chronos.Chronos2Model(config))
+    pipeline = chronos.Chronos2Pipeline(chronos.Chronos2Model(config))
+    pipeline.model.eval()  # as the downloaded model is: from_pretrained sets evaluation mode
+    return pipeline
 
 
 def test_forecasts_read_the_models_own_context_and_have_the_right_shape_and_order(monkeypatch):
@@ -161,6 +163,8 @@ def test_fine_tuning_uses_the_library_defaults_and_accumulates_to_one_default_ba
     seen = {}
 
     class Pipeline:
+        model = torch.nn.Module()
+
         def fit(self, inputs, **kwargs):
             seen.update(kwargs)
             return self
@@ -172,3 +176,77 @@ def test_fine_tuning_uses_the_library_defaults_and_accumulates_to_one_default_ba
     assert seen["num_steps"] == 1000 and seen["learning_rate"] == 1e-6 and seen["finetune_mode"] == "full"
     assert "context_length" not in seen  # the model's own
     assert seen["batch_size"] == 34 and seen["gradient_accumulation_steps"] == 8 and seen["seed"] == 42
+
+
+def test_a_seed_always_gives_the_same_fine_tuned_model_whether_it_runs_alone_or_after_another(tmp_path):
+    import chronos2
+
+    torch.manual_seed(0)
+    pretrained = tiny_pipeline()  # stands in for the downloaded weights, which are the same every time
+    df = make_features(days=60)
+    demand, cov, grid = regular_grid(df)
+    positions = grid.get_indexer(df.index[day_windows(df.index)[-3:]])
+
+    def run(seed, name):
+        tuned = chronos2.fine_tune(pretrained, demand, cov, grid, positions[0] - gap_steps, seed, tmp_path / name,
+                                   micro_tasks=2, steps=3)
+        return chronos2.forecast(tuned, demand, cov, positions, True)
+
+    alone, again = run(1, "a"), run(1, "b")
+    run(42, "c")
+    assert np.array_equal(alone, again) and np.array_equal(alone, run(1, "d"))
+
+
+def test_one_machine_per_seed_gives_the_same_forecasts_as_one_machine_for_all(tmp_path, monkeypatch):
+    import chronos2
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(chronos2, "first_training_day", "2024-01-25")
+    torch.manual_seed(0)
+    pretrained = tiny_pipeline()
+    df = make_features(days=60)
+    demand, cov, grid = regular_grid(df)
+    days = grid.get_indexer(df.index[day_windows(df.index)])
+    calib_positions, test_positions = days[-6:-3], days[-3:]
+    values = {"archive": (None, None)}
+
+    def run(run_seeds, path):
+        runs = chronos2.all_runs(pretrained, demand, cov, grid, calib_positions, test_positions, values, 8, 2,
+                                 run_seeds=run_seeds, zero_shot=seeds[0] in run_seeds)
+        chronos2.runs_table(runs, grid, calib_positions, test_positions, run_seeds).to_csv(path)
+        return path
+
+    together = run(list(seeds), tmp_path / "all.csv")
+    split = [run([seed], tmp_path / f"seed{seed}.csv") for seed in seeds]
+    times = [grid[(positions[:, None] + np.arange(horizon)).ravel()] for positions in (calib_positions, test_positions)]
+    one, many = chronos2.read_runs(together, *times), chronos2.read_runs(split, *times)
+    assert set(one) == set(many)
+    for key in one:
+        for a, b in zip(one[key], many[key]):
+            assert np.array_equal(np.mean(a, axis=0), np.mean(b, axis=0))
+    with pytest.raises(SystemExit, match="seeds"):
+        chronos2.read_runs(split[:2], *times)  # a missing seed is refused, never averaged over fewer
+    with pytest.raises(SystemExit, match="more than one file"):
+        chronos2.read_runs([*split, split[0]], *times)
+
+
+def test_seeds_must_be_some_of_the_shared_seeds():
+    from gpu_files import parse_seeds
+
+    assert parse_seeds(None) == list(seeds) and parse_seeds([1]) == [1]
+    for wrong in ([7], [1, 1]):
+        with pytest.raises(SystemExit):
+            parse_seeds(wrong)
+
+
+def test_the_fine_tuned_model_forecasts_with_its_dropout_off(tmp_path):
+    import chronos2
+
+    torch.manual_seed(0)
+    df = make_features(days=60)
+    demand, cov, grid = regular_grid(df)
+    positions = grid.get_indexer(df.index[day_windows(df.index)[-3:]])
+    tuned = chronos2.fine_tune(tiny_pipeline(), demand, cov, grid, positions[0] - gap_steps, 42, tmp_path, 8, 2)
+    assert not tuned.model.training
+    first, again = (chronos2.forecast(tuned, demand, cov, positions, True) for _ in range(2))
+    assert np.array_equal(first, again)

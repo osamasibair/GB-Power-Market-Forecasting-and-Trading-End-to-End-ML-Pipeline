@@ -1,11 +1,14 @@
 """Save what this project's own PatchTST (src/own_patchtst.py) does inside for every test day, for the dashboard's
 "Inside the Transformer" page: the week of demand it reads, how RevIN rescales that week, and how much each of
-tomorrow's 48 half hours attends to each of the 27 patches of the week through the cross attention head. The deployed
-dashboard has no PyTorch, so this is worked out once here, from seed 42's model trained before the test year, and saved:
+tomorrow's 48 half hours attends to each of the patches of the week through the cross attention head. It's the tuned
+version (experiments/tuning/tune_patchtst.py: its settings chosen on the four quarters before the calibration year,
+the head fixed by design).
+The deployed dashboard has no PyTorch, so this is worked out once here, from seed 42's model trained before the test
+year, and saved:
 - transformer_inputs: one row per test day, with the week of demand it read and the RevIN mean, spread and weights
-- transformer_attention: one row per forecast half hour, with its attention over the 27 patches (adding up to 1)
+- transformer_attention: one row per forecast half hour, with its attention over the patches (adding up to 1)
 - docs/own_patchtst_influence.png: which past half hours each of tomorrow's forecasts depends on most
-Run after src/own_patchtst.py (or its --import, with its saved models put in models/):
+Run after the tuning's --import, with its saved own_patchtst_tuned_seed42.pt put in models/:
     python src/walkthrough.py"""
 from pathlib import Path
 
@@ -15,7 +18,7 @@ import torch
 
 from forecast_windows import gap_steps, history_steps, horizon, seeds
 
-model_path = Path("models") / f"own_patchtst_seed{seeds[0]}.pt"
+model_path = Path("models") / f"own_patchtst_tuned_seed{seeds[0]}.pt"
 influence_path = Path("docs") / "own_patchtst_influence.png"
 
 
@@ -61,7 +64,7 @@ if __name__ == "__main__":
     from plot_patchtst import influence, influence_plot
 
     if not model_path.exists():
-        raise SystemExit(f"{model_path} not found: run src/own_patchtst.py, or put the models its --from-file run saved "
+        raise SystemExit(f"{model_path} not found: put the model experiments/tuning/tune_patchtst.py --from-file saved "
                          "in models/")
     model, saved = PatchTSTForecaster.load(model_path)
     df = load_table("features")

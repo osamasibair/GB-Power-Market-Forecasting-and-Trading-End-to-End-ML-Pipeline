@@ -1,8 +1,10 @@
-"""This project's own PatchTST, implemented from the paper with a cross attention head, at its own default settings: the
-model the dashboard's Inside the Transformer page walks through (src/walkthrough.py), because its cross attention shows
-where each of tomorrow's half hours looks in the past week, which the official model's attention can't. It's not in
-the model comparison, which uses the official PatchTST (src/patchtst.py), and the tuning experiment tunes it
-(experiments/tuning/tune_patchtst.py).
+"""This project's own PatchTST, implemented from the paper with a cross attention head, at its own default settings. Its
+cross attention shows where each of tomorrow's half hours looks in the past week, which the official model's attention
+can't, so the dashboard's Inside the Transformer page walks through it (src/walkthrough.py), in its tuned version:
+experiments/tuning/tune_patchtst.py chooses its other settings (on the four quarters before the calibration year),
+with the head fixed by design.
+This default version is the tuning's starting point. Neither is in the model comparison, which uses the official
+PatchTST (src/patchtst.py).
 
 It reads the past week of demand as 27 overlapping 12 hour patches, rescaled by RevIN, and forecasts the 48 half hours of
 the forecast day from them and that day's weather and calendar inputs: each half hour builds a query from its inputs and
@@ -17,8 +19,7 @@ are kept in the own_patchtst_forecasts table, apart from the comparison's.
 On a GPU machine without the database (see src/gpu_files.py), then back here:
     python src/own_patchtst.py --from-file gpu_input.csv.gz --to-file own_patchtst_runs.csv.gz   # on the GPU
     python src/own_patchtst.py --import own_patchtst_runs.csv.gz                                  # here
-Its saved models (own_patchtst_seed42.pt and the other seeds, next to the forecasts file) go in models/ for
-src/walkthrough.py. Or everything here, with the database (slow without a GPU):
+Or everything here, with the database (slow without a GPU):
     python src/own_patchtst.py"""
 import argparse
 import json
@@ -204,7 +205,10 @@ class PatchTSTForecaster:
         torch.manual_seed(s["seed"])
         starts = np.asarray(starts)
         cov = covariate_matrix(df)[starts[:, None] + np.arange(horizon)][..., self.columns()].reshape(-1, len(self.columns()))
-        self.cov_mean, self.cov_std = cov.mean(axis=0), cov.std(axis=0) + 1e-6
+        # an input that never changes in the training data (Christmas, when training ends before any) is left
+        # unscaled, as sklearn's StandardScaler does; dividing by its zero spread would blow it up when it appears
+        spread = cov.std(axis=0)
+        self.cov_mean, self.cov_std = cov.mean(axis=0), np.where(spread > 1e-8, spread + 1e-6, 1.0).astype(np.float32)
         where = device()
         history, future, actual = (t.to(where) for t in self.tensors(df, starts))
         if valid is not None:
@@ -301,12 +305,13 @@ def training_starts(index, last, settings=None):
     return training_windows(index, last)[::stride]
 
 
-def fit_own(df, last, verbose=False, **settings):
+def fit_own(df, last, verbose=False, callback=None, **settings):
     """Trained like every model with early stopping: on the first three quarters of the training days before `last`,
-    stopped on the last quarter, then trained again on all of them for the epochs that run chose."""
+    stopped on the last quarter, then trained again on all of them for the epochs that run chose. `callback(epoch,
+    loss)` gets the first run's held-out loss after each epoch (for Optuna's pruning)."""
     starts = training_starts(df.index, last, settings)
     fit_part, valid = held_out(df.index, starts, last)
-    first = PatchTSTForecaster(**settings).fit(df, fit_part, valid=valid, verbose=verbose)
+    first = PatchTSTForecaster(**settings).fit(df, fit_part, valid=valid, verbose=verbose, callback=callback)
     if verbose:
         print(f"  early stopping chose {first.best_epochs} epochs; training again on all {len(starts):,} windows")
     final = PatchTSTForecaster(**settings).fit(df, starts, epochs=first.best_epochs, verbose=verbose)
@@ -391,8 +396,12 @@ if __name__ == "__main__":
             began = time.perf_counter()
             PatchTSTForecaster().fit(df, starts, epochs=1)
             epoch = time.perf_counter() - began
+            from forecast_windows import tuning_folds
+
             default_run = epoch * defaults["max_epochs"] * 4 * len(seeds)
-            trial = epoch * len(training_starts(df.index, calibration_start)) / len(starts) * defaults["max_epochs"]
+            # a trial trains as fit_own does for each tuning period: on three quarters of the days before it, then all
+            trial = sum(epoch * len(training_starts(df.index, start)) / len(starts) * defaults["max_epochs"] * 1.75
+                        for start, _ in tuning_folds)
             raise SystemExit(f"one epoch over {len(starts):,} windows: {epoch:.0f}s, so at most "
                              f"{default_run / 60:.0f} minutes for all {len(seeds)} seeds ({defaults['max_epochs']} epochs, "
                              f"four trainings per seed), and roughly {(40 * trial + default_run) / 3600:.1f} hours for the "
@@ -403,8 +412,7 @@ if __name__ == "__main__":
 
         pd.concat([runs_frame(df.index, calib_days, test_days, *pair, seeds, w) for w, pair in runs.items()]
                   ).to_csv(args.to_file)
-        raise SystemExit(f"saved {args.to_file} and the models next to it: import it with --import {args.to_file}, "
-                         f"and put own_patchtst_seed{seeds[0]}.pt in models/ for src/walkthrough.py")
+        raise SystemExit(f"saved {args.to_file} and the models next to it: import it with --import {args.to_file}")
 
     from comparison import print_scores, rows, scored
     from db import load_table
