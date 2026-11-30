@@ -1,7 +1,7 @@
 import numpy as np
 from test_patchtst import make_features
 
-from ridge import alphas, choose_alpha, design, ridge_forecasts
+from ridge import alpha, design, make_model, ridge_forecasts
 
 
 def test_the_day_of_the_year_wraps_round_so_new_year_neighbours_are_close():
@@ -13,12 +13,37 @@ def test_the_day_of_the_year_wraps_round_so_new_year_neighbours_are_close():
     assert distance < 0.05
 
 
-def test_the_penalty_is_chosen_from_the_grid_using_the_calibration_period_only():
-    df = make_features(days=120)
-    fit_part, calib = df.iloc[: 80 * 48], df.iloc[80 * 48 : 100 * 48]
-    alpha, scores = choose_alpha(fit_part, calib)
-    assert alpha in scores and set(scores) == {float(a) for a in alphas}
-    assert scores[alpha] == min(scores.values())
+def test_the_penalty_is_the_scikit_learn_default():
+    import inspect
+
+    from sklearn.linear_model import Ridge
+
+    assert alpha == inspect.signature(Ridge).parameters["alpha"].default == 1.0
+    assert make_model().steps[-1][1].alpha == 1.0
+
+
+def test_ridge_trains_only_on_the_shared_training_days(monkeypatch):
+    import comparison
+
+    df = make_features(days=150)
+    calibration_start, split_date = df.index[90 * 48], df.index[120 * 48]
+    monkeypatch.setattr(comparison, "first_training_day", str(df.index[30 * 48]))
+    fitted = []
+    import ridge
+
+    real = ridge.make_model
+
+    def spy():
+        model = real()
+        original = model.fit
+        model.fit = lambda x, y: fitted.append(x.index) or original(x, y)
+        return model
+
+    monkeypatch.setattr(ridge, "make_model", spy)
+    calib = df[(df.index >= calibration_start) & (df.index < split_date)]
+    ridge_forecasts(df, calib, df[df.index >= split_date], calibration_start, split_date)
+    assert all(index.min() == df.index[30 * 48] for index in fitted)
+    assert fitted[0].max() < calibration_start and fitted[1].max() < split_date
 
 
 def test_forecasts_are_close_and_the_range_is_symmetric_and_calibrated_on_the_calibration_period():

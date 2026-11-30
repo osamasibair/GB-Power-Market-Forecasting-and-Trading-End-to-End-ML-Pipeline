@@ -14,15 +14,14 @@ names = {
     "chronos2": "Chronos-2 (zero shot, demand only)",
     "chronos2_covariates": "Chronos-2 (zero shot, with weather)",
     "chronos2_finetuned": "Chronos-2 (fine tuned, with weather)",
-    "patchtst": "PatchTST (trained from scratch)",
+    "patchtst": "PatchTST (official, trained from scratch)",
     "ridge": "Ridge regression baseline (linear, same features as LightGBM)",
     "lightgbm": "LightGBM",
-    "blend": "Best blend (35% LightGBM, 5% PatchTST, 60% fine tuned Chronos-2)",
+    "tide": "TiDE (trained from scratch)",
+    "blend": "Best blend (chosen on the calibration year)",
 }
 colours = {"Actual": "#888780", "LightGBM": "#eb6834", "PatchTST": "#2a78d6",
            "Chronos-2 fine tuned": "#7f56d9", "Best blend": "#1baf7a", "Ensemble": "#e87ba4"}
-best_blend = {"lightgbm": 0.35, "patchtst": 0.05, "chronos2_finetuned": 0.60}
-blend_names = {"lightgbm": "LightGBM", "patchtst": "PatchTST", "chronos2_finetuned": "fine tuned Chronos-2"}
 
 
 def load_optional(name):
@@ -30,6 +29,18 @@ def load_optional(name):
         return load_table(name)
     except ValueError:
         return None
+
+
+def chosen_blend():
+    """The final blend's shares, as src/ensemble.py chose them on the calibration year (models with a share only)."""
+    table = load_optional("ensemble_best")
+    if table is None:
+        return {}
+    return {row.model: round(float(row.weight), 2) for row in table.itertuples() if row.weight > 0}
+
+
+best_blend = chosen_blend()
+blend_names = {model: names.get(model, model).split(" (")[0] for model in best_blend}
 
 
 def scores(forecasts):
@@ -51,7 +62,9 @@ def scores(forecasts):
 
 def add_best_blend(forecasts, calibration):
     """Add the final blend to the test year forecasts, with its 80% range recalibrated on the calibration year like the other models, so it matches src/ensemble.py."""
-    if calibration is None or any(m not in forecasts or m not in calibration for m in best_blend):
+    if "blend" in forecasts:
+        return forecasts  # saved by src/ensemble.py
+    if not best_blend or calibration is None or any(m not in forecasts or m not in calibration for m in best_blend):
         return forecasts
     def mix(frame, part):
         return sum(weight * frame[f"{model}{part}"] for model, weight in best_blend.items())
@@ -80,13 +93,18 @@ def week_chart(week, chosen):
     return chart.properties(height=420)
 
 def rebalance(moved):
-    """Share what the moved slider leaves between the other two in their current ratio, so the shares always add up to 100%."""
+    """Share what the moved slider leaves between the others in their current ratio, so the shares always add up to 100%."""
     others = [model for model in best_blend if model != moved]
+    if not others:
+        st.session_state[f"share_{moved}"] = 1.0
+        return
     left = round(1 - st.session_state[f"share_{moved}"], 2)
-    a, b = (st.session_state[f"share_{model}"] for model in others)
-    first = left / 2 if a + b == 0 else left * a / (a + b)
-    first = round(round(first / 0.05) * 0.05, 2)
-    st.session_state[f"share_{others[0]}"], st.session_state[f"share_{others[1]}"] = first, round(left - first, 2)
+    current = [st.session_state[f"share_{model}"] for model in others]
+    total = sum(current)
+    shares = [left / len(others) if total == 0 else left * share / total for share in current]
+    rounded = [round(round(share / 0.05) * 0.05, 2) for share in shares[:-1]]
+    for model, share in zip(others, [*rounded, round(left - sum(rounded), 2)]):
+        st.session_state[f"share_{model}"] = share
 
 
 def reset_shares():
@@ -117,9 +135,10 @@ def weight_chart(table, weight, name, label):
 
 
 def month_chart(forecasts):
-    """The test MAPE in each month for the slider blend, the best blend and the three models in it."""
+    """The test MAPE in each month for the slider blend, the best blend and the main models."""
     lines = {"ensemble": "Ensemble", "blend": "Best blend", "chronos2_finetuned": "Chronos-2 fine tuned",
              "lightgbm": "LightGBM", "patchtst": "PatchTST"}
+    lines = {key: name for key, name in lines.items() if key in forecasts}
     actual = forecasts["actual"]
     errors = pd.DataFrame({name: (forecasts[key] - actual).abs() / actual * 100 for key, name in lines.items()})
     data = errors.groupby(errors.index.to_period("M")).mean()
@@ -150,7 +169,7 @@ def influence_chart(influence):
 
 
 st.title("Gradient Boosting vs Deep Learning")
-st.caption("LightGBM, the gradient boosting model in production, against three kinds of deep learning model: PatchTST, a transformer implemented in PyTorch and trained from scratch on this data, Chronos-Bolt and Chronos-2, Amazon's pretrained time series models, used without training, and Chronos-2 fine tuned on this data. Every model sees demand up to 08:00 the day before plus tomorrow's weather and calendar (except the demand only versions), gets the same conformal calibration, and is scored on the same test days (1 September 2025 to 31 August 2026, clock change days skipped).")
+st.caption("Every model at its published defaults, with no tuning, so the comparison is about the models alone: LightGBM (gradient boosting), ridge regression (linear), PatchTST and TiDE (the authors' official code, trained from scratch on this data), Chronos-Bolt and Chronos-2 (Amazon's pretrained models, used without training) and Chronos-2 fine tuned on this data. Every model that learns from the data trains on the same days with three random seeds averaged, sees demand up to 08:00 the day before plus tomorrow's weather and calendar (except the demand only versions), gets the same conformal calibration, and is scored on the same test days (1 September 2025 to 31 August 2026, clock change days skipped).")
 
 forecasts = load_optional("transformer_forecasts")
 if forecasts is None:
@@ -172,10 +191,10 @@ if "blend" in forecasts:
     left.metric("Best blend: test MAPE", f"{mape('blend'):.2f}%", f"{mape('blend') - mape('lightgbm'):+.2f} vs LightGBM", delta_color="inverse")
     middle.metric("In 80% range", f"{covered:.1f}%", "target 80%", delta_color="off")
     right.metric("Average range width", f"{width('blend'):,.0f} MW", f"{width('blend') - width('lightgbm'):+,.0f} MW vs LightGBM", delta_color="inverse")
-st.caption("Lower error is better, and a well calibrated 80% range contains about 80% of actual values. Fine tuned Chronos-2 is the only single model that beats LightGBM, and a blend of LightGBM, PatchTST and fine tuned Chronos-2 does better still (4.36% MAPE). LightGBM stays in production until the blend passes a live shadow test.")
+st.caption("Lower error is better, and a well calibrated 80% range contains about 80% of actual values. The best blend is the weighted average of the models with the lowest calibration-year error, scored once on the test year.")
 
-if "blend" in forecasts:
-    st.subheader("Blending LightGBM, PatchTST and fine tuned Chronos-2")
+if "blend" in forecasts and best_blend:
+    st.subheader("Blending the models")
     for model, name in blend_names.items():
         st.session_state.setdefault(f"share_{model}", best_blend[model])
         st.slider(f"Share of {name} in the blend", 0.0, 1.0, step=0.05, key=f"share_{model}", on_change=rebalance, args=(model,))
@@ -188,11 +207,12 @@ if "blend" in forecasts:
     left.metric("Test MAPE", f"{row['test_mape']:.2f}%", f"{row['test_mape'] - lightgbm_row['test_mape']:+.2f} vs LightGBM", delta_color="inverse")
     middle.metric("In 80% range", f"{row['test_coverage']:.1f}%", "target 80%", delta_color="off")
     right.metric("Average range width", f"{row['test_width']:,.0f} MW", f"{row['test_width'] - lightgbm_row['test_width']:+,.0f} MW vs LightGBM", delta_color="inverse")
-    moved = "chronos2_finetuned"
+    moved = max(best_blend, key=best_blend.get)  # the model with the largest share
     table = st.cache_data(share_table)(calibration, forecasts, moved, tuple(shares.items()))
     label = ", ".join(f"{shares[model]:.0%} {name}" for model, name in blend_names.items())
     st.altair_chart(weight_chart(table, shares[moved], blend_names[moved], label), width="stretch")
-    st.caption(f"The three shares always add up to 100%: moving one slider shares the rest between the other two in their current ratio. The chart moves the share of fine tuned Chronos-2 from 0% to 100%, with LightGBM and PatchTST sharing the rest in their current ratio. The defaults are the best blend, chosen on the calibration year ({best_blend['lightgbm']:.0%} LightGBM, {best_blend['patchtst']:.0%} PatchTST, {best_blend['chronos2_finetuned']:.0%} fine tuned Chronos-2) and scored once on the test year. The test-year line is shown for transparency: choosing the weights from it would be cheating. Each blend's 80% range is recalibrated on the calibration year.")
+    chosen_label = ", ".join(f"{share:.0%} {blend_names[model]}" for model, share in best_blend.items())
+    st.caption(f"The shares always add up to 100%: moving one slider shares the rest between the others in their current ratio. The chart moves the share of {blend_names[moved]} from 0% to 100%, with the others sharing the rest in their current ratio. The defaults are the best blend, chosen on the calibration year ({chosen_label}) and scored once on the test year. The test-year line is shown for transparency: choosing the weights from it would be cheating. Each blend's 80% range is recalibrated on the calibration year.")
 
 first, last = forecasts.index.min().date(), forecasts.index.max().date()
 default = min(max(pd.Timestamp("2026-01-05").date(), first), last)
@@ -213,10 +233,10 @@ influence = load_optional("transformer_influence")
 if influence is not None:
     st.subheader("What the transformer looks at")
     st.altair_chart(influence_chart(influence), width="stretch")
-    st.caption("How many MW each of tomorrow's forecasts moves per MW change in each past half-hour, averaged over every test day (the gradient of the forecast). The influence peaks at the same times every day across the week and is stronger for daytime forecasts, so the transformer matches times of day, as LightGBM's same time yesterday and last week features do. The most recent full day matters most.")
+    st.caption("How many MW each of PatchTST's forecasts for tomorrow moves per MW change in each past half-hour, averaged over every test day (the gradient of the forecast, seed 42).")
 
 training = load_optional("transformer_training")
 if training is not None:
     st.subheader("Training")
-    st.line_chart(training.rename_axis("epoch").rename(columns={"loss": "calibration-year loss"}), x_label="Epoch", y_label="Loss")
-    st.caption(f"The loss on the calibration year after each pass over the training data. Training stopped when it stopped improving, and the best epoch ({int(training['loss'].idxmin())}) was kept.")
+    st.line_chart(training.rename_axis("epoch").rename(columns={"loss": "held-out loss"}), x_label="Epoch", y_label="Loss")
+    st.caption(f"PatchTST (seed 42): the loss on the held-out last quarter of the training days after each pass over the rest, as its published recipe stops early. The best epoch ({int(training['loss'].idxmin())}) was kept, and the model then trained again on all the training days for that many epochs.")

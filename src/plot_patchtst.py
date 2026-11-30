@@ -1,10 +1,11 @@
 """Draw the PatchTST figures for the README into docs/:
-- a week of test period forecasts from PatchTST and LightGBM against actual demand, with PatchTST's 80% range
-- the learning curve the early stopping chose from
-- which half hours of the past week each of tomorrow  s forecasts depends on most (the gradient of the forecast with respect to each past value, averaged over every test day)"""
+- a week of test period forecasts from PatchTST and LightGBM against actual demand, with PatchTST's 80% range, as they
+  are in the comparison (every seed averaged, the range calibrated on the calibration year)
+- the learning curve early stopping chose from (seed 42, on the held-out last quarter of the training days)
+- which half hours of the past week each of tomorrow's forecasts depends on most (the gradient of seed 42's forecast
+  with respect to each past value, averaged over every test day)
+Run after src/train_patchtst.py (or its --import) has added PatchTST to the tables and saved models/patchtst_seed42.pt."""
 import argparse
-import multiprocessing
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import matplotlib.dates as mdates
@@ -15,7 +16,7 @@ from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.ticker import FuncFormatter
 
 from db import load_table, save_table
-from forecast_windows import day_windows, gap_steps, history_steps, horizon
+from forecast_windows import day_windows, gap_steps, history_steps, horizon, seeds
 
 docs, models = Path("docs"), Path("models")
 ink, muted, grid = "#0b0b0b", "#52514e", "#e4e3df"
@@ -23,14 +24,6 @@ blue, blue_band, orange = "#2a78d6", "#cde2fb", "#eb6834"
 influence_map = LinearSegmentedColormap.from_list(
     "influence", ["#fcfcfb", "#cde2fb", "#86b6ef", "#3987e5", "#1c5cab", "#0d366b"])
 thousands = FuncFormatter(lambda value, _: f"{value:,.0f}")
-
-
-def lightgbm_forecast(positions):
-    """LightGBM trained only on data before the test period, forecasting the given rows. Runs in its own process."""
-    from train import features, split_date, train_model
-
-    df = load_table("features")
-    return train_model(df[df.index < split_date]).predict(df.iloc[positions][features])
 
 
 def style(ax):
@@ -57,13 +50,14 @@ def pick_week(df, test_days, week):
     return start, chosen
 
 
-def forecast_week(df, model, adjustment, starts, lightgbm, start):
-    rows = (starts[:, None] + np.arange(horizon)).ravel()
-    predicted = model.predict(df, starts).reshape(-1, 3)
-    frame = pd.DataFrame({
-        "low": predicted[:, 0] - adjustment, "patchtst": predicted[:, 1], "high": predicted[:, 2] + adjustment,
-        "lightgbm": lightgbm, "actual": df["demand"].to_numpy()[rows],
-    }, index=df.index[rows].tz_localize("UTC").tz_convert("Europe/London"))
+def forecast_week(forecasts, df, starts, start):
+    """`forecasts` is the transformer_forecasts table: the week's rows, as every model is scored."""
+    times = df.index[(starts[:, None] + np.arange(horizon)).ravel()]
+    week = forecasts.loc[times]
+    frame = pd.DataFrame({"low": week["patchtst_low"].to_numpy(), "patchtst": week["patchtst"].to_numpy(),
+                          "high": week["patchtst_high"].to_numpy(), "lightgbm": week["lightgbm"].to_numpy(),
+                          "actual": week["actual"].to_numpy()},
+                         index=times.tz_localize("UTC").tz_convert("Europe/London"))
     frame = frame.reindex(pd.date_range(frame.index.min(), frame.index.max(), freq="30min"))
 
     fig, ax = plt.subplots(figsize=(10, 4.2), dpi=150)
@@ -95,8 +89,8 @@ def learning_curve(losses):
                 arrowprops={"arrowstyle": "-", "color": muted, "linewidth": 0.6})
     style(ax)
     ax.set_xlabel("Epoch", color=muted, fontsize=9)
-    ax.set_ylabel("Calibration-year loss", color=muted, fontsize=9)
-    ax.set_title("Early stopping on the calibration year", loc="left", fontsize=11, color=ink)
+    ax.set_ylabel("Held-out loss", color=muted, fontsize=9)
+    ax.set_title("Early stopping on the last quarter of the training days", loc="left", fontsize=11, color=ink)
     fig.tight_layout()
     fig.savefig(docs / "patchtst_learning_curve.png", bbox_inches="tight")
     plt.close(fig)
@@ -109,7 +103,7 @@ def influence(df, model, starts):
 
     history, future, _ = model.tensors(df, starts)
     history.requires_grad_(True)
-    median = model.net(history, future)[..., 1]
+    median = model.net(history, future)[:, gap_steps:, 1]  # the forecast day's 48 median forecasts
     grads = np.zeros((horizon, history_steps))
     for step in range(horizon):
         (gradient,) = torch.autograd.grad(median[:, step].sum(), history, retain_graph=True)
@@ -163,8 +157,10 @@ def summary_text(model):
     except ImportError:
         lines.append("(install torchinfo for the table)")
     else:
-        n_covariates = len(model.cov_mean)
-        lines.append(str(summary(model.net, input_size=[(1, history_steps), (1, horizon, n_covariates)], verbose=0)))
+        from forecast_windows import steps_ahead
+
+        lines.append(str(summary(model.net, input_size=[(1, history_steps), (1, steps_ahead, len(model.input_mean))],
+                                 verbose=0)))
     (docs / "patchtst_summary.txt").write_text("\n".join(lines) + "\n")
     return parameters
 
@@ -174,33 +170,29 @@ if __name__ == "__main__":
     parser.add_argument("--week", help="Monday of the week to plot, YYYY-MM-DD (default: the week with the highest test-period peak)")
     args = parser.parse_args()
 
-    saved_path = models / "patchtst.pt"
+    saved_path = models / f"patchtst_seed{seeds[0]}.pt"
     if not saved_path.exists():
-        raise SystemExit("models/patchtst.pt not found, run src/train_patchtst.py first")
+        raise SystemExit(f"{saved_path} not found, run src/train_patchtst.py (or its --import) first")
     df = load_table("features")
+    forecasts = load_table("transformer_forecasts")
+    if "patchtst" not in forecasts:
+        raise SystemExit("PatchTST isn't in transformer_forecasts yet, run src/train_patchtst.py --import first")
     docs.mkdir(exist_ok=True)
 
     from patchtst import PatchTSTForecaster
 
     model, saved = PatchTSTForecaster.load(saved_path)
-    if "split_date" not in saved:
-        raise SystemExit("models/patchtst.pt is from an older version, run src/train_patchtst.py again")
     test_days = day_windows(df.index, saved["split_date"])
     start, week = pick_week(df, test_days, args.week)
-    rows = (week[:, None] + np.arange(horizon)).ravel()
-
-    print(f"lightgbm: forecasting the week of {start:%d %b %Y} in a separate process")
-    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
-        lightgbm = pool.submit(lightgbm_forecast, rows).result()
-
-    forecast_week(df, model, saved["adjustment"], week, lightgbm, start)
+    forecast_week(forecasts, df, week, start)
     print("saved docs/patchtst_forecast_week.png")
-    if saved.get("valid_losses"):
-        learning_curve(saved["valid_losses"])
+    curve = load_table("transformer_training")["loss"].to_numpy()
+    if len(curve):
+        learning_curve(curve)
         print("saved docs/patchtst_learning_curve.png")
     grads = influence(df, model, test_days)
     influence_plot(grads)
     print(f"saved docs/patchtst_influence.png ({len(test_days)} test days)")
     save_table(influence_table(grads), "transformer_influence")
     print("saved transformer_influence for the dashboard")
-    print(f"saved docs/patchtst_summary.txt ({summary_text(model):,} parameters)")
+    print(f"PatchTST has {summary_text(model):,} parameters, saved docs/patchtst_summary.txt")

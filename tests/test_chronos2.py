@@ -1,23 +1,45 @@
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 from test_patchtst import make_features
 
 from chronos2 import (
-    add_columns,
+    accumulation,
     day_inputs,
-    export,
-    load_export,
+    defaults,
     names,
-    read_forecasts,
+    read_runs,
     regular_grid,
+    runs_table,
     steps_ahead,
-    to_rows,
     training_series,
+    variates,
 )
-from forecast_windows import day_windows, gap_steps, horizon
+from forecast_windows import day_windows, gap_steps, horizon, seeds
 
 torch.set_num_threads(1)
+
+
+def test_the_fine_tuning_settings_are_the_library_defaults():
+    import inspect
+
+    chronos = pytest.importorskip("chronos")
+    signature = inspect.signature(chronos.Chronos2Pipeline.fit).parameters
+    for name, value in defaults.items():
+        assert signature[name].default == value, name
+    assert signature["context_length"].default is None  # the model's own context length
+
+
+def test_accumulated_batches_hold_exactly_the_tasks_of_one_default_batch():
+    tasks = -(-256 // variates)  # a default batch fills with whole tasks until it holds at least 256 series
+    assert variates == 12 and tasks == 22
+    for micro in (1, 2, 11, 22):
+        batch_size, accumulate = accumulation(micro)
+        per_batch = -(-batch_size // variates)
+        assert per_batch == micro and per_batch * accumulate == tasks
+    with pytest.raises(SystemExit):
+        accumulation(4)
 
 
 def test_the_grid_has_no_gaps_and_missing_demand_stays_missing():
@@ -41,51 +63,41 @@ def test_each_day_sees_demand_up_to_08_00_and_covariates_for_the_next_80_half_ho
     assert set(plain) == {"target"}
 
 
-def test_fine_tuning_only_sees_data_before_the_cutoff():
-    df = make_features(days=20)
-    demand, cov, _ = regular_grid(df)
-    (series,) = training_series(demand, cov, end=600)
-    assert len(series["target"]) == 600 and all(len(v) == 600 for v in series["past_covariates"].values())
+def test_fine_tuning_only_sees_the_shared_training_days_before_the_cutoff(monkeypatch):
+    import chronos2
 
-
-def test_new_columns_must_match_the_saved_table():
-    import pandas as pd
-
-    table = pd.DataFrame({"actual": [1.0, 2.0]})
-    assert list(add_columns(table, {"chronos2": np.array([1.5, 2.5])}).columns) == ["actual", "chronos2"]
-    with pytest.raises(SystemExit):
-        add_columns(table, {"chronos2": np.array([1.0])})
-
-
-def test_the_exported_file_gives_back_the_same_inputs_and_days(tmp_path):
-    df = make_features(days=20)
-    df = df.drop(df.index[500:510])
+    df = make_features(days=40)
     demand, cov, grid = regular_grid(df)
-    days = grid.get_indexer(df.index[day_windows(df.index)])
-    calib, test = days[:5], days[5:]
-    export(tmp_path / "input.csv.gz", demand, cov, grid, calib, test)
-    demand2, cov2, grid2, calib2, test2 = load_export(tmp_path / "input.csv.gz")
-    assert np.allclose(demand2, demand, equal_nan=True) and np.allclose(cov2, cov, atol=1e-5)
-    assert grid2.equals(grid) and list(calib2) == list(calib) and list(test2) == list(test)
+    monkeypatch.setattr(chronos2, "first_training_day", "2024-01-25")
+    (series,) = training_series(demand, cov, grid, end=1500)
+    first = grid.get_indexer([pd.Timestamp("2024-01-25")])[0] - steps_ahead
+    assert len(series["target"]) == 1500 - first and series["target"][0] == demand[first]
+    assert all(len(v) == len(series["target"]) for v in series["past_covariates"].values())
 
 
-def test_forecasts_made_elsewhere_are_read_back_in_order_and_checked(tmp_path):
-    import pandas as pd
-
+def test_runs_made_elsewhere_are_read_back_by_version_and_seed_and_checked(tmp_path):
     df = make_features(days=20)
     _, _, grid = regular_grid(df)
     days = grid.get_indexer(df.index[day_windows(df.index)])
     calib, test = days[:3], days[3:5]
-    made = np.arange(5 * horizon * 3, dtype=float).reshape(5, horizon, 3)
-    pd.concat([to_rows(made[:3], grid, calib, "calibration"), to_rows(made[3:], grid, test, "test")]).to_csv(tmp_path / "out.csv.gz")
+    rng = np.random.default_rng(0)
+    runs = {("chronos2", "archive"): (rng.normal(size=(1, 3, horizon, 3)), rng.normal(size=(1, 2, horizon, 3))),
+            ("chronos2_finetuned", "archive"): (rng.normal(size=(len(seeds), 3, horizon, 3)),
+                                                rng.normal(size=(len(seeds), 2, horizon, 3))),
+            ("chronos2_finetuned", "day_ahead"): (rng.normal(size=(len(seeds), 3, horizon, 3)),
+                                                  rng.normal(size=(len(seeds), 2, horizon, 3)))}
+    runs_table(runs, grid, calib, test).to_csv(tmp_path / "runs.csv.gz")
 
     def times(positions):
         return grid[(positions[:, None] + np.arange(horizon)).ravel()]
 
-    calib_back, test_back = read_forecasts(tmp_path / "out.csv.gz", times(calib), times(test))
-    assert np.allclose(calib_back, made[:3].reshape(-1, 3)) and np.allclose(test_back, made[3:].reshape(-1, 3))
+    back = read_runs(tmp_path / "runs.csv.gz", times(calib), times(test))
+    assert set(back) == set(runs)
+    for key, (calib_runs, test_runs) in runs.items():
+        assert np.allclose(back[key][0], calib_runs.reshape(len(calib_runs), -1, 3))
+        assert np.allclose(back[key][1], test_runs.reshape(len(test_runs), -1, 3))
     with pytest.raises(SystemExit):
-        read_forecasts(tmp_path / "out.csv.gz", times(calib[:2]), times(test))
+        read_runs(tmp_path / "runs.csv.gz", times(calib[:2]), times(test))
 
 
 def tiny_pipeline():
@@ -94,51 +106,69 @@ def tiny_pipeline():
 
     levels = [0.01, 0.05, *[round(x, 1) for x in np.arange(0.1, 0.95, 0.1)], 0.95, 0.99]
     config = Chronos2CoreConfig(d_model=32, d_kv=8, d_ff=64, num_layers=1, num_heads=4, chronos_config={
-        "context_length": 1024, "input_patch_size": 16, "input_patch_stride": 16, "output_patch_size": 16,
+        "context_length": 512, "input_patch_size": 16, "input_patch_stride": 16, "output_patch_size": 16,
         "quantiles": levels, "use_reg_token": True, "use_arcsinh": True, "max_output_patches": 8})
     return chronos.Chronos2Pipeline(chronos.Chronos2Model(config))
 
 
-def test_forecasts_from_a_tiny_untrained_chronos2_have_the_right_shape_and_order():
-    pipeline = tiny_pipeline()
-    from chronos2 import forecast
+def test_forecasts_read_the_models_own_context_and_have_the_right_shape_and_order(monkeypatch):
+    import chronos2
 
+    pipeline = tiny_pipeline()
     df = make_features(days=30)
     demand, cov, grid = regular_grid(df)
     positions = grid.get_indexer(df.index[day_windows(df.index)[-2:]])
-    out = forecast(pipeline, demand, cov, positions, context=512, use_covariates=True)
+    seen = []
+    real = chronos2.day_inputs
+    monkeypatch.setattr(chronos2, "day_inputs", lambda *a, **k: seen.append(a[3]) or real(*a, **k))
+    out = chronos2.forecast(pipeline, demand, cov, positions, use_covariates=True)
+    assert seen == [512]
     assert out.shape == (2, horizon, 3)
     assert (out[..., 0] <= out[..., 1]).all() and (out[..., 1] <= out[..., 2]).all()
 
 
-def test_fine_tuning_runs_and_gives_calibration_and_test_forecasts(tmp_path, monkeypatch):
-    from argparse import Namespace
-
-    pipeline = tiny_pipeline()
-    from chronos2 import fine_tuned_forecasts
+def test_fine_tuning_runs_every_seed_and_gives_calibration_and_test_forecasts(tmp_path, monkeypatch):
+    import chronos2
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(chronos2, "first_training_day", "2024-01-25")
     df = make_features(days=60)
     demand, cov, grid = regular_grid(df)
     days = grid.get_indexer(df.index[day_windows(df.index)])
-    settings = Namespace(context=512, steps=2, learning_rate=1e-5, batch_size=8, accumulate=2, seed=42)
-    calib, test = fine_tuned_forecasts(pipeline, demand, cov, days[-6:-3], days[-3:], settings)
-    assert calib.shape == test.shape == (3, horizon, 3)
+    shift = {name: np.full((3, 80), 5.0) for name in ("temperature_2m", "shortwave_radiation", "hdd")}
+    runs = chronos2.fine_tuned_runs(tiny_pipeline(), demand, cov, grid, days[-6:-3], days[-3:],
+                                    {"archive": (None, None), "day_ahead": (shift, shift)}, micro_tasks=11, steps=2)
+    assert set(runs) == {"archive", "day_ahead"}
+    for calib, test in runs.values():
+        assert calib.shape == test.shape == (len(seeds), 3, horizon, 3)
 
 
-def test_fine_tuning_with_the_same_seed_repeats_and_another_seed_differs(tmp_path, monkeypatch):
-    from chronos2 import fine_tune, forecast
-
-    monkeypatch.chdir(tmp_path)
-    df = make_features(days=60)
+def test_the_day_ahead_weather_replaces_only_the_future_weather_inputs():
+    df = make_features(days=20)
     demand, cov, grid = regular_grid(df)
-    days = grid.get_indexer(df.index[day_windows(df.index)])
+    positions = grid.get_indexer(df.index[day_windows(df.index)[-2:]])
+    values = {"temperature_2m": np.full((2, steps_ahead), 99.0), "hdd": np.zeros((2, steps_ahead))}
+    plain = day_inputs(demand, cov, positions, 500, True)
+    ahead = day_inputs(demand, cov, positions, 500, True, values)
+    assert (ahead[1]["future_covariates"]["temperature_2m"] == 99).all()
+    assert np.array_equal(ahead[1]["past_covariates"]["temperature_2m"], plain[1]["past_covariates"]["temperature_2m"])
+    assert np.array_equal(ahead[1]["future_covariates"]["is_holiday"], plain[1]["future_covariates"]["is_holiday"])
 
-    def run(seed):
-        torch.manual_seed(0)  # the same starting model every time, so only the fine tuning seed differs
-        tuned = fine_tune(tiny_pipeline(), demand, cov, days[-3] - gap_steps, 512, 3, 1e-3, 8, 1, seed, tmp_path / str(seed))
-        return forecast(tuned, demand, cov, days[-3:], 512, True)
 
-    first = run(1)
-    assert np.allclose(first, run(1))
-    assert not np.allclose(first, run(2))
+def test_fine_tuning_uses_the_library_defaults_and_accumulates_to_one_default_batch(tmp_path, monkeypatch):
+    import chronos2
+
+    seen = {}
+
+    class Pipeline:
+        def fit(self, inputs, **kwargs):
+            seen.update(kwargs)
+            return self
+
+    monkeypatch.setattr(chronos2, "first_training_day", "2024-01-25")
+    df = make_features(days=40)
+    demand, cov, grid = regular_grid(df)
+    chronos2.fine_tune(Pipeline(), demand, cov, grid, 1500, 42, tmp_path, micro_tasks=2)
+    assert seen["num_steps"] == 1000 and seen["learning_rate"] == 1e-6 and seen["finetune_mode"] == "full"
+    assert "context_length" not in seen  # the model's own
+    assert seen["batch_size"] == 24 and seen["gradient_accumulation_steps"] == 11 and seen["seed"] == 42

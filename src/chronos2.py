@@ -1,33 +1,36 @@
 """Chronos-2, Amazon's pretrained time series model, which unlike Chronos-Bolt can also read covariates. Three versions
-are compared with the other models on the same days:
+are compared with the other models on the same days, each at the library's published defaults (chronos-forecasting
+2.3.2), as every model in this project is used:
 - zero shot, demand only (like the Chronos-Bolt comparison)
 - zero shot, with tomorrow's weather and calendar as known future covariates
-- fine tuned on this data, with the same covariates
+- fine tuned on this data, with the same covariates: Chronos2Pipeline.fit's defaults, full fine-tuning for 1000 steps at
+  a learning rate of 1e-6 with batches of 256 series, and the model's own context length
 
-Every version sees what the live job has at 08:00 the day before: demand up to then, plus the weather and calendar for
-the 16 hour gap and the forecast day. Each forecasts the 80 half hours from 08:00 and keeps the last 48. Every version
-gets the same conformal calibration as the other models. The fine-tuned version is fitted twice, like PatchTST: on data
-before the calibration year (giving the calibration-year forecasts the calibration and the ensemble weights use), then
-on all data before the test year (giving the test forecasts).
+Every version sees what the live job has at 08:00 the day before: demand up to then (as much as the model's own context
+length, its default), plus the weather and calendar for the 16 hour gap and the forecast day. Each forecasts the 80 half
+hours from 08:00 and keeps the last 48. The fine-tuned version is fitted twice for each seed in forecast_windows.seeds:
+on the training days before the calibration year (its calibration-year forecasts), then on the training days before the
+test year (its test forecasts). Like every model it trains only on the shared training days (from
+forecast_windows.first_training_day), and its seeds' forecasts are averaged and calibrated the same way
+(src/comparison.py).
+
+A batch of 256 series doesn't fit in a T4's memory, so each update adds up the gradients of several smaller batches
+(gradient accumulation), which trains as one batch of 256 does (the same average loss over the same tasks): the batches are filled with whole tasks of one
+target and its covariates (12 series), so a batch of 256 holds 22 tasks, and the smaller batches together hold the same
+22 (accumulation).
 
 Results are added as columns to the transformer_forecasts and transformer_calibration tables, so run
-src/train_patchtst.py first (it rewrites those tables), then this.
-    python src/chronos2.py                  # all three versions
-    python src/chronos2.py --steps 20       # a quick check that fine-tuning runs, before the full run
-    python src/chronos2.py --skip-finetune  # only the two zero shot versions
-Fine-tuning a 120M parameter model needs a real GPU, so it can also run on another machine (such as Google Colab)
-that has no access to the database. Export the inputs, fine-tune there, and import the forecasts:
-    python src/chronos2.py --export chronos2_input.csv.gz                                   # here
-    python src/chronos2.py --from-file chronos2_input.csv.gz --to-file chronos2_finetuned.csv.gz   # on the GPU
-    python src/chronos2.py --import chronos2_finetuned.csv.gz                               # here again
-To measure how much fine tuning varies between runs, repeat it with other random seeds and import each run under its own
-name, which adds it as extra columns without replacing the main one:
-    python src/chronos2.py --from-file chronos2_input.csv.gz --to-file chronos2_finetuned_seed1.csv.gz --seed 1
-    python src/chronos2.py --import chronos2_finetuned_seed1.csv.gz --name chronos2_finetuned_seed1"""""
+src/train_patchtst.py first (it rewrites those tables), then this. Fine-tuning a 120M parameter model needs a real GPU,
+so it runs on another machine (such as a Kaggle notebook) from the file src/gpu_files.py exports:
+    python src/chronos2.py --from-file gpu_input.csv.gz --to-file chronos2_runs.csv.gz      # on the GPU: every version
+    python src/chronos2.py --from-file gpu_input.csv.gz --to-file chronos2_runs.csv.gz --steps 5   # a quick check first
+    python src/chronos2.py --import chronos2_runs.csv.gz                                     # here
+or, with a GPU here, straight from the database:
+    python src/chronos2.py"""
 import argparse
-import multiprocessing
+import math
+import shutil
 import time
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -35,17 +38,20 @@ import pandas as pd
 
 from forecast_windows import (
     covariate_matrix,
-    covariates,
-    cycles,
     day_windows,
+    first_training_day,
     gap_steps,
     horizon,
+    names,
+    seeds,
+    sort_quantiles,
+    steps_ahead,
 )
 
 model_name = "amazon/chronos-2"
-names = covariates + [f"{kind}_{name}" for name in cycles for kind in ("sin", "cos")]
-steps_ahead = gap_steps + horizon  # the 16 hour gap plus tomorrow
 quantile_levels = [0.1, 0.5, 0.9]
+defaults = {"learning_rate": 1e-6, "num_steps": 1000, "batch_size": 256, "finetune_mode": "full"}  # Chronos2Pipeline.fit
+variates = 1 + len(names)  # each training task: the demand and its covariates
 versions = {
     "chronos2": ("Chronos-2, zero shot, demand only", False, False),
     "chronos2_covariates": ("Chronos-2, zero shot, with weather and calendar", True, False),
@@ -62,45 +68,69 @@ def regular_grid(df):
     return df["demand"].reindex(full).to_numpy(np.float32), cov.to_numpy(np.float32), full
 
 
-def day_inputs(demand, cov, positions, context, use_covariates):
+def context_length(pipeline):
+    """The model's own context length, its default."""
+    return pipeline.model_context_length
+
+
+def day_inputs(demand, cov, positions, context, use_covariates, values=None):
     """One input per forecast day starting at `positions`: demand up to the 08:00 cutoff, and with covariates their past
-    values plus their values for the next 80 half hours (the gap and the day), which are known in advance."""
+    values plus their values for the next 80 half hours (the gap and the day), which are known in advance. `values`
+    replaces the weather for those 80 with the weather known at each cutoff (src/day_ahead.py's window_values)."""
     inputs = []
-    for p in positions:
+    for day, p in enumerate(positions):
         cut = p - gap_steps
         first = max(0, cut - context)
         item = {"target": demand[first:cut]}
         if use_covariates:
             item["past_covariates"] = {name: cov[first:cut, i] for i, name in enumerate(names)}
             item["future_covariates"] = {name: cov[cut:p + horizon, i] for i, name in enumerate(names)}
+            for name, value in (values or {}).items():
+                if name in names:
+                    item["future_covariates"][name] = value[day].astype(np.float32)
         inputs.append(item)
     return inputs
 
 
-def forecast(pipeline, demand, cov, positions, context, use_covariates):
+def forecast(pipeline, demand, cov, positions, use_covariates, values=None):
     """Forecasts in MW for each day, shape (days, 48, 3): the 10%, 50% and 90% quantiles of tomorrow's half hours."""
-    inputs = day_inputs(demand, cov, positions, context, use_covariates)
+    inputs = day_inputs(demand, cov, positions, context_length(pipeline), use_covariates, values)
     predicted, _ = pipeline.predict_quantiles(inputs, prediction_length=steps_ahead, quantile_levels=quantile_levels)
-    # sorted so the 10% forecast can never sit above the median or the median above the 90%
-    return np.sort(np.stack([p[0, gap_steps:, :].numpy() for p in predicted]), axis=-1)
+    return sort_quantiles(np.stack([p[0, gap_steps:, :].numpy() for p in predicted]))
 
 
-def training_series(demand, cov, end):
-    """All history before position `end` as one long series. Fine-tuning samples random windows from it."""
-    return [{"target": demand[:end], "past_covariates": {name: cov[:end, i] for i, name in enumerate(names)}}]
+def training_series(demand, cov, grid, end):
+    """The training days before position `end` as one long series, which fine-tuning samples random windows from. It
+    starts 80 half hours (the default min_past) before first_training_day, so the earliest target fine-tuning can
+    sample is on that day, as for every other model."""
+    start = max(0, grid.get_indexer([pd.Timestamp(first_training_day)])[0] - steps_ahead)
+    return [{"target": demand[start:end], "past_covariates": {name: cov[start:end, i] for i, name in enumerate(names)}}]
 
 
-def fine_tune(pipeline, demand, cov, end, context, steps, learning_rate, batch_size, accumulate, seed, output_dir):
-    """A fine tuned copy of `pipeline`, trained only on data before position `end`. Every covariate is marked as known
-    in advance, as weather forecasts and the calendar are. Gradients from `accumulate` batches are added up before each
-    update, which trains like a batch that many times bigger without needing the memory for it. `seed` sets which
-    training windows are sampled and the dropout, so runs with different seeds show how much fine tuning varies."""
+def accumulation(micro_tasks):
+    """The batch size and number of accumulated batches that train exactly as the default batch of 256 series: the
+    default batch fills with whole tasks until it holds at least 256 series, so it holds 22 tasks of 12, and
+    `micro_tasks` tasks per smaller batch must divide those 22."""
+    tasks = math.ceil(defaults["batch_size"] / variates)
+    if tasks % micro_tasks:
+        raise SystemExit(f"--micro-tasks must divide the {tasks} tasks of a default batch: "
+                         f"{[d for d in range(1, tasks + 1) if tasks % d == 0]}")
+    return micro_tasks * variates, tasks // micro_tasks
+
+
+def fine_tune(pipeline, demand, cov, grid, end, seed, output_dir, micro_tasks=2, steps=None):
+    """A fine tuned copy of `pipeline` at the library defaults, trained only on the training days before position
+    `end`. Every covariate is marked as known in advance, as weather forecasts and the calendar are. `seed` sets which
+    training windows are sampled and the dropout. `steps` other than the default is only for a quick check."""
     from chronos.chronos2.preprocess import from_list_of_dicts
 
-    inputs = from_list_of_dicts(training_series(demand, cov, end), prediction_length=steps_ahead, known_covariates_names=names)
-    return pipeline.fit(inputs, prediction_length=steps_ahead, context_length=context, num_steps=steps,
-                        learning_rate=learning_rate, batch_size=batch_size, output_dir=str(output_dir),
-                        gradient_accumulation_steps=accumulate, seed=seed)
+    batch_size, accumulate = accumulation(micro_tasks)
+    inputs = from_list_of_dicts(training_series(demand, cov, grid, end), prediction_length=steps_ahead,
+                                known_covariates_names=names)
+    return pipeline.fit(inputs, prediction_length=steps_ahead, num_steps=steps or defaults["num_steps"],
+                        learning_rate=defaults["learning_rate"], finetune_mode=defaults["finetune_mode"],
+                        batch_size=batch_size, gradient_accumulation_steps=accumulate, seed=seed,
+                        output_dir=str(output_dir))
 
 
 def load_pipeline(device):
@@ -111,176 +141,175 @@ def load_pipeline(device):
     return BaseChronosPipeline.from_pretrained(model_name, device_map=device, torch_dtype=torch.float32)
 
 
-def fine_tuned_forecasts(pretrained, demand, cov, calib_positions, test_positions, args):
-    """Fine tune twice, then forecast the calibration days with the model trained before them and the test days with the
-    model trained on everything before the test year. Each model only sees data up to its first forecast's 08:00 cutoff."""
-    settings = (args.context, args.steps, args.learning_rate, args.batch_size, args.accumulate, args.seed)
-    print(f"fine-tuning for {args.steps} steps with seed {args.seed} on data before the calibration year")
-    early = fine_tune(pretrained, demand, cov, calib_positions[0] - gap_steps, *settings, Path("models") / "chronos2-early")
-    print("fine-tuning again on all data before the test year")
-    final = fine_tune(pretrained, demand, cov, test_positions[0] - gap_steps, *settings, Path("models") / "chronos2-final")
-    return (forecast(early, demand, cov, calib_positions, args.context, True),
-            forecast(final, demand, cov, test_positions, args.context, True))
+def fine_tuned_runs(pretrained, demand, cov, grid, calib_positions, test_positions, values, micro_tasks=2, steps=None):
+    """For each seed: fine tune twice, then forecast the calibration days with the model trained before them and the
+    test days with the model trained on the training days before the test year, with each weather in `values`
+    ({weather: (calibration values, test values)}): {weather: ((seeds, days, 48, 3), (seeds, days, 48, 3))}."""
+    runs = {name: ([], []) for name in values}
+    for seed in seeds:
+        started = time.perf_counter()
+        print(f"fine-tuning with seed {seed} on the training days before the calibration year")
+        early = fine_tune(pretrained, demand, cov, grid, calib_positions[0] - gap_steps, seed,
+                          Path("models") / f"chronos2-early-{seed}", micro_tasks, steps)
+        for name, (calib_values, _) in values.items():
+            runs[name][0].append(forecast(early, demand, cov, calib_positions, True, calib_values))
+        del early
+        shutil.rmtree(Path("models") / f"chronos2-early-{seed}", ignore_errors=True)  # its forecasts are made: free the disk
+        print(f"fine-tuning with seed {seed} on the training days before the test year")
+        final = fine_tune(pretrained, demand, cov, grid, test_positions[0] - gap_steps, seed,
+                          Path("models") / f"chronos2-final-{seed}", micro_tasks, steps)
+        for name, (_, test_values) in values.items():
+            runs[name][1].append(forecast(final, demand, cov, test_positions, True, test_values))
+        del final
+        shutil.rmtree(Path("models") / f"chronos2-final-{seed}", ignore_errors=True)
+        print(f"seed {seed} done ({time.perf_counter() - started:.0f}s)")
+    return {name: (np.stack(calib), np.stack(test)) for name, (calib, test) in runs.items()}
 
 
-def export(path, demand, cov, grid, calib_positions, test_positions):
-    """Everything fine tuning needs, for running it on a machine with a GPU: the half hourly grid of demand and
-    covariates, with the start of every calibration and test day marked."""
-    frame = pd.DataFrame(cov, index=pd.Index(grid, name="timestamp"), columns=names)
-    frame.insert(0, "demand", demand)
-    frame["role"] = ""
-    frame.iloc[calib_positions, frame.columns.get_loc("role")] = "calibration"
-    frame.iloc[test_positions, frame.columns.get_loc("role")] = "test"
-    frame.to_csv(path)
-
-
-def load_export(path):
-    frame = pd.read_csv(path, index_col="timestamp", parse_dates=True)
-    role = frame["role"].fillna("")
-    return (frame["demand"].to_numpy(np.float32), frame[names].to_numpy(np.float32), frame.index,
-            np.flatnonzero(role == "calibration"), np.flatnonzero(role == "test"))
-
-
-def to_rows(forecasts, grid, positions, role):
-    """Day forecasts of shape (days, 48, 3) as one row per half hour, with its timestamp."""
-    quantiles = forecasts.reshape(-1, 3)
-    times = grid[(np.asarray(positions)[:, None] + np.arange(horizon)).ravel()]
-    return pd.DataFrame({"role": role, "low": quantiles[:, 0], "median": quantiles[:, 1], "high": quantiles[:, 2]},
-                        index=pd.Index(times, name="timestamp"))
-
-
-def read_forecasts(path, calib_times, test_times):
-    """The calibration and test forecasts made on another machine, checked against the days this machine expects."""
-    frame = pd.read_csv(path, index_col="timestamp", parse_dates=True)
-    out = []
-    for role, expected in (("calibration", calib_times), ("test", test_times)):
-        part = frame[frame["role"] == role]
-        if not part.index.equals(pd.DatetimeIndex(expected)):
-            raise SystemExit(f"the {role} days in {path} don't match the database, export the inputs again")
-        out.append(part[["low", "median", "high"]].to_numpy())
-    return out
-
-
-def add_columns(table, forecasts):
-    """The saved forecast table with this model's columns added, replacing any from an earlier run."""
-    table = table.copy()
-    for name, values in forecasts.items():
-        if len(values) != len(table):
-            raise SystemExit(f"{name} has {len(values)} rows but the table has {len(table)}, run src/train_patchtst.py again")
-        table[name] = values
-    return table
-
-
-def scored(table, keys):
-    from train_patchtst import summary
-    actual = table["actual"].to_numpy()
+def all_runs(pretrained, demand, cov, grid, calib_positions, test_positions, values, micro_tasks=2, steps=None,
+             finetune=True):
+    """Every version's calibration and test forecasts with each weather in `values`: {(version, weather): ((runs,
+    days, 48, 3), (runs, days, 48, 3))}, one run for the zero shot versions (they have no randomness) and one per seed
+    for the fine-tuned one. The demand-only version reads no weather, so it's the same with either."""
     out = {}
-    for key in keys:
-        if key in table:
-            low, high = (table[f"{key}_low"].to_numpy(), table[f"{key}_high"].to_numpy()) if f"{key}_low" in table else (None, None)
-            out[key] = summary(actual, table[key].to_numpy(), low, high)
+    for key, (label, use_covariates, tuned) in versions.items():
+        started = time.perf_counter()
+        if tuned:
+            if finetune:
+                for name, pair in fine_tuned_runs(pretrained, demand, cov, grid, calib_positions, test_positions,
+                                                  values, micro_tasks, steps).items():
+                    out[key, name] = pair
+        else:
+            for name, (calib_values, test_values) in values.items():
+                if use_covariates or name == "archive":
+                    out[key, name] = (forecast(pretrained, demand, cov, calib_positions, use_covariates, calib_values)[None],
+                                      forecast(pretrained, demand, cov, test_positions, use_covariates, test_values)[None])
+                else:
+                    out[key, name] = out[key, "archive"]
+        print(f"{label}: done ({time.perf_counter() - started:.0f}s)")
     return out
+
+
+def weather_values(df, calib_days, test_days, weather):
+    """{weather: (calibration values, test values)} for the archived weather (no change) and, with the day_ahead_weather
+    table, the weather known at each cutoff."""
+    from comparison import day_ahead_values
+
+    values = {"archive": (None, None)}
+    if weather is not None:
+        values["day_ahead"] = (day_ahead_values(df, calib_days, weather, "calibration days"),
+                               day_ahead_values(df, test_days, weather, "test days"))
+    return values
+
+
+def runs_table(runs, grid, calib_positions, test_positions):
+    """Every version's runs as one row per half hour, with its version, weather and seed."""
+    from gpu_files import runs_frame
+
+    parts = []
+    for (key, name), (calib, test) in runs.items():
+        run_seeds = list(seeds) if versions[key][2] else [0]
+        frame = runs_frame(grid, calib_positions, test_positions, calib, test, run_seeds, name)
+        frame.insert(0, "version", key)
+        parts.append(frame)
+    return pd.concat(parts)
+
+
+def read_runs(path, calib_times, test_times):
+    """Every version's runs made on another machine, with each weather: {(version, weather): (calib, test)}, checked
+    against the half hours this machine expects."""
+    from gpu_files import read_all
+
+    frame = pd.read_csv(path, index_col="timestamp", parse_dates=True)
+    return {(key, name): pair for key, part in frame.groupby("version", sort=False)
+            for name, pair in read_all(part.drop(columns="version"), calib_times, test_times).items()}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--context", type=int, default=1024, help="half hours of past demand each forecast sees (default 1024, about 3 weeks)")
-    parser.add_argument("--steps", type=int, default=500, help="fine-tuning steps (default 500)")
-    parser.add_argument("--learning-rate", type=float, default=1e-5, help="fine-tuning learning rate (default 1e-5)")
-    parser.add_argument("--batch-size", type=int, default=32,
-                        help="fine-tuning batch size, counting each covariate as a series, so 32 is about 3 windows (default 32)")
-    parser.add_argument("--accumulate", type=int, default=4,
-                        help="batches whose gradients are added up before each update, so 32 x 4 trains like 128 (default 4)")
-    parser.add_argument("--seed", type=int, default=42,
-                        help="random seed for fine-tuning (default 42, the Hugging Face default the first run used)")
+    parser.add_argument("--micro-tasks", type=int, default=2,
+                        help="tasks in each smaller batch whose gradients are added up into one default batch of 22 tasks "
+                             "(1, 2, 11 or 22; default 2, which fits a T4). Only the memory used changes")
+    parser.add_argument("--steps", type=int, default=None, help="fine-tuning steps for a quick check (default: the 1000 published)")
     parser.add_argument("--device", default=None, help="cpu, mps (Apple GPU) or cuda (default: cuda or mps if there is one, otherwise cpu)")
     parser.add_argument("--skip-finetune", action="store_true", help="only run the two zero shot versions")
-    parser.add_argument("--export", metavar="FILE", help="save the inputs for fine-tuning on another machine, then stop")
-    parser.add_argument("--from-file", metavar="FILE", help="on the GPU machine: fine-tune from an exported file, no database needed")
-    parser.add_argument("--to-file", metavar="FILE", default="chronos2_finetuned.csv.gz", help="where --from-file saves the forecasts")
-    parser.add_argument("--import", dest="import_file", metavar="FILE", help="add fine-tuned forecasts made on another machine")
-    parser.add_argument("--name", default="chronos2_finetuned",
-                        help="column name for --import, such as chronos2_finetuned_seed1 for a run with another seed (default chronos2_finetuned)")
+    parser.add_argument("--from-file", metavar="FILE", help="on the GPU machine: run from src/gpu_files.py's export, no database needed")
+    parser.add_argument("--to-file", metavar="FILE", default="chronos2_runs.csv.gz", help="where --from-file saves the forecasts")
+    parser.add_argument("--import", dest="import_file", metavar="FILE", help="add forecasts made on another machine")
+    parser.add_argument("--time-steps", type=int, metavar="N",
+                        help="with --from-file: time N fine-tuning steps at the defaults, print the estimate, then stop")
     args = parser.parse_args()
+    accumulation(args.micro_tasks)  # refuse a size that wouldn't train as the default batch, before any work
 
+    import torch
+
+    device = args.device or ("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     if args.from_file:
-        import torch
+        from gpu_files import load
 
-        device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
-        demand, cov, grid, calib_positions, test_positions = load_export(args.from_file)
-        started = time.perf_counter()
-        calib, test = fine_tuned_forecasts(load_pipeline(device), demand, cov, calib_positions, test_positions, args)
-        pd.concat([to_rows(calib, grid, calib_positions, "calibration"), to_rows(test, grid, test_positions, "test")]).to_csv(args.to_file)
-        raise SystemExit(f"saved {args.to_file} ({time.perf_counter() - started:.0f}s), import it with --import {args.to_file}")
+        df, calib_days, test_days, _, _, weather = load(args.from_file)
+        demand, cov, grid = regular_grid(df)
+        calib_positions, test_positions = grid.get_indexer(df.index[calib_days]), grid.get_indexer(df.index[test_days])
+        if args.time_steps:
+            pretrained = load_pipeline(device)
+            fine_tune(pretrained, demand, cov, grid, test_positions[0] - gap_steps, seeds[0], Path("models") / "warm-up",
+                      args.micro_tasks, 1)
+            began = time.perf_counter()
+            fine_tune(pretrained, demand, cov, grid, test_positions[0] - gap_steps, seeds[0], Path("models") / "timing",
+                      args.micro_tasks, args.time_steps)
+            per_step = (time.perf_counter() - began) / args.time_steps
+            raise SystemExit(f"{per_step:.1f}s a step: about {per_step * defaults['num_steps'] / 3600:.1f} hours a "
+                             f"fine-tune, {per_step * defaults['num_steps'] * 2 * len(seeds) / 3600:.1f} for all "
+                             f"{2 * len(seeds)} (plus forecasting)")
+        values = weather_values(df, calib_days, test_days, weather)
+        runs = all_runs(load_pipeline(device), demand, cov, grid, calib_positions, test_positions, values,
+                        args.micro_tasks, args.steps, not args.skip_finetune)
+        runs_table(runs, grid, calib_positions, test_positions).to_csv(args.to_file)
+        raise SystemExit(f"saved {args.to_file}, import it with --import {args.to_file}")
 
-    from ablation import dates
+    from comparison import (
+        add_columns,
+        calibrated,
+        column,
+        print_scores,
+        rows,
+        scored,
+        seed_average,
+    )
     from db import load_table, save_table
+    from forecast_windows import calibration_start, split_date
     from tracking import log_run
-    from train_patchtst import conformal_adjustment, rows, summary
 
-    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
-        calibration_start, split_date, target = pool.submit(dates).result()
     df = load_table("features")
-    calib_days = day_windows(df.index, calibration_start, split_date)
-    test_days = day_windows(df.index, split_date)
-    demand, cov, grid = regular_grid(df)
-    calib_positions = grid.get_indexer(df.index[calib_days])
-    test_positions = grid.get_indexer(df.index[test_days])
-    actual_calib = df[target].to_numpy()[rows(calib_days)]
-    actual_test = df[target].to_numpy()[rows(test_days)]
-
-    if args.export:
-        export(args.export, demand, cov, grid, calib_positions, test_positions)
-        raise SystemExit(f"saved {args.export} ({len(calib_days)} calibration and {len(test_days)} test days)")
-
-    raw = {}
+    calib_days, test_days = day_windows(df.index, calibration_start, split_date), day_windows(df.index, split_date)
     if args.import_file:
-        raw[args.name] = read_forecasts(args.import_file, df.index[rows(calib_days)], df.index[rows(test_days)])
-        device = "imported"
+        runs = read_runs(args.import_file, df.index[rows(calib_days)], df.index[rows(test_days)])
     else:
-        import torch
+        try:
+            weather = load_table("day_ahead_weather")
+        except ValueError:
+            weather = None
+            print("day_ahead_weather not found (run src/day_ahead.py): only the archived weather is scored")
+        demand, cov, grid = regular_grid(df)
+        calib_positions, test_positions = grid.get_indexer(df.index[calib_days]), grid.get_indexer(df.index[test_days])
+        runs = all_runs(load_pipeline(device), demand, cov, grid, calib_positions, test_positions,
+                        weather_values(df, calib_days, test_days, weather), args.micro_tasks, args.steps,
+                        not args.skip_finetune)
+        runs = {key: (calib.reshape(len(calib), -1, 3), test.reshape(len(test), -1, 3)) for key, (calib, test) in runs.items()}
 
-        device = args.device or ("mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu")
-        pretrained = load_pipeline(device)
-        for key, (label, use_covariates, tuned) in versions.items():
-            started = time.perf_counter()
-            if tuned:
-                if args.skip_finetune:
-                    continue
-                calib, test = fine_tuned_forecasts(pretrained, demand, cov, calib_positions, test_positions, args)
-            else:
-                print(f"{key}: forecasting {len(calib_days)} calibration days and {len(test_days)} test days")
-                calib = forecast(pretrained, demand, cov, calib_positions, args.context, use_covariates)
-                test = forecast(pretrained, demand, cov, test_positions, args.context, use_covariates)
-            raw[key] = (calib.reshape(-1, 3), test.reshape(-1, 3))
-            print(f"{key}: done ({time.perf_counter() - started:.0f}s)")
+    test_table, calib_table = load_table("transformer_forecasts"), load_table("transformer_calibration")
+    actual_calib = calib_table["actual"].to_numpy()
+    for (key, name), (calib, test) in runs.items():
+        calib_columns, test_columns, _ = calibrated(column(key, name), seed_average(calib), seed_average(test), actual_calib)
+        test_table, calib_table = add_columns(test_table, test_columns), add_columns(calib_table, calib_columns)
+        print(f"{column(key, name)}: {len(calib)} run(s) averaged")
+    save_table(test_table, "transformer_forecasts")
+    save_table(calib_table, "transformer_calibration")
+    print("added Chronos-2 to transformer_forecasts and transformer_calibration")
 
-    test_forecasts, calib_forecasts, results = {}, {}, {}
-    for key, (calib, test) in raw.items():
-        adjustment = conformal_adjustment(actual_calib, calib[:, 0], calib[:, 2])
-        calib_forecasts.update({key: calib[:, 1], f"{key}_low": calib[:, 0] - adjustment, f"{key}_high": calib[:, 2] + adjustment})
-        test_forecasts.update({key: test[:, 1], f"{key}_low": test[:, 0] - adjustment, f"{key}_high": test[:, 2] + adjustment})
-        results[key] = summary(actual_test, test[:, 1], test[:, 0] - adjustment, test[:, 2] + adjustment)
-
-    forecasts_table = add_columns(load_table("transformer_forecasts"), test_forecasts)
-    calibration_table = add_columns(load_table("transformer_calibration"), calib_forecasts)
-    save_table(forecasts_table, "transformer_forecasts")
-    save_table(calibration_table, "transformer_calibration")
-    print(f"added {', '.join(raw)} to transformer_forecasts and transformer_calibration")
-
-    seeds = sorted(c for c in forecasts_table if c.startswith("chronos2_finetuned_seed") and not c.endswith(("_low", "_high")))
-    everything = scored(forecasts_table, ["baseline", "chronos", *versions, *seeds, "patchtst", "lightgbm"])
-    print(f"\n{'model':22} {'MAE':>7} {'RMSE':>7} {'MAPE':>7} {'in range':>9} {'width':>8}")
-    for name, m in everything.items():
-        interval = f"{m['coverage']:8.1f}% {m['width']:6.0f} MW" if "coverage" in m else f"{'-':>9} {'-':>8}"
-        print(f"{name:22} {m['mae']:7.0f} {m['rmse']:7.0f} {m['mape']:6.2f}% {interval}")
-
-    log_run(experiment="demand-chronos2",
-            params={"model": model_name, "context": args.context, "steps": args.steps, "learning_rate": args.learning_rate,
-                    "batch_size": args.batch_size, "accumulate": args.accumulate, "device": device},
-            metrics={f"{name}_{k}": v for name, m in results.items() for k, v in m.items()}, files=[])
-
-    runs = [everything[k]["mape"] for k in ["chronos2_finetuned", *seeds] if k in everything]
-    if len(runs) > 1:
-        print(f"\nfine-tuned Chronos-2 over {len(runs)} seeds: test MAPE {np.mean(runs):.2f}% ± {np.std(runs, ddof=1):.2f}"
-              f" (runs: {', '.join(f'{m:.2f}%' for m in runs)})")
+    results = scored(test_table, [column(key, name) for name in ("archive", "day_ahead")
+                                  for key in ("baseline", "chronos", *versions, "patchtst", "lightgbm")])
+    print_scores(results)
+    log_run(experiment="demand-chronos2", params={"model": model_name, "seeds": ",".join(map(str, seeds)), **defaults},
+            metrics={f"{name}_{k}": v for name, m in results.items() for k, v in m.items() if name.startswith("chronos2")},
+            files=[])

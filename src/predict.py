@@ -25,13 +25,16 @@ def predict_day(model, df, date, quantile=None):
     if day.empty:
         raise ValueError(f"no data for {date}")
     forecast = model.predict(day[features])
+    if quantile is not None:
+        # the 10%, 50% and 90% forecasts sorted so they never cross, then the range calibrated and kept from crossing
+        # the median, the same steps every model's forecasts go through in the comparison (src/comparison.py)
+        low, forecast, high = np.sort(np.stack([quantile["models"][0.1].predict(day[features]), forecast,
+                                                quantile["models"][0.9].predict(day[features])], axis=-1), axis=-1).T
     result = pd.DataFrame({"forecast": forecast, "actual": day["demand"]}, index=day.index)
     if quantile is not None:
         adjustment = quantile["adjustment"]
-        low = quantile["models"][0.1].predict(day[features]) - adjustment
-        high = quantile["models"][0.9].predict(day[features]) + adjustment
-        result["low"] = np.minimum(low, forecast)
-        result["high"] = np.maximum(high, forecast)
+        result["low"] = np.minimum(low - adjustment, forecast)
+        result["high"] = np.maximum(high + adjustment, forecast)
     return result
 
 if __name__ == "__main__":

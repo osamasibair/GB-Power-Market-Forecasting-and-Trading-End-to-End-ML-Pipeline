@@ -1,4 +1,4 @@
-"""Train quantile models that give a range of likely demand, not just one number."""
+"""Train quantile models that give a range of likely demand, not just one number, with LightGBM's library defaults."""
 from pathlib import Path
 
 import joblib
@@ -7,18 +7,20 @@ import numpy as np
 
 from db import load_table
 from evaluate import metrics, quantile_loss
+from forecast_windows import (
+    calibration_start,
+)
 from tracking import log_run
 from train import features, split_date, target
 
 models = Path("models")
 quantiles = [0.1, 0.5, 0.9]
-calibration_start = "2024-09-01"
 
 
-def train_quantile_models(train):
+def train_quantile_models(train, seed=42):
     fitted = {}
     for q in quantiles:
-        model = lgb.LGBMRegressor(objective="quantile", alpha=q, n_estimators=500, learning_rate=0.05, random_state=42, verbose=-1)
+        model = lgb.LGBMRegressor(objective="quantile", alpha=q, random_state=seed, verbose=-1)
         model.fit(train[features], train[target])
         fitted[q] = model
     return fitted
@@ -34,9 +36,11 @@ def interval_report(name, actual, low, high):
 
 
 if __name__ == "__main__":
+    from comparison import training_rows
+
     df = load_table("features")
-    train = df[df.index < split_date]
-    fit_part = train[train.index < calibration_start]
+    train = training_rows(df, split_date)
+    fit_part = training_rows(df, calibration_start)
     calib = train[train.index >= calibration_start]
     test = df[df.index >= split_date]
 

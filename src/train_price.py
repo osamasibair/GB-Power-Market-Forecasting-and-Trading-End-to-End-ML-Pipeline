@@ -20,7 +20,7 @@ target = "price"
 
 
 def train_price_model(train, cols):
-    model = lgb.LGBMRegressor(n_estimators=500, learning_rate=0.05, random_state=42, verbose=-1)
+    model = lgb.LGBMRegressor(random_state=42, verbose=-1)
     model.fit(train[cols], train[target])
     return model
 

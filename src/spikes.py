@@ -25,7 +25,7 @@ def label_spikes(df, threshold):
 
 
 def make_classifier():
-    return lgb.LGBMClassifier(n_estimators=500, learning_rate=0.05, random_state=42, verbose=-1)
+    return lgb.LGBMClassifier(random_state=42, verbose=-1)
 
 
 if __name__ == "__main__":

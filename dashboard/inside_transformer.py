@@ -1,5 +1,6 @@
-"""Inside the Transformer: a step by step walk through what PatchTST does for one test day, from the week it reads to
-the forecast it makes, using the real inputs and attention saved by src/walkthrough.py."""
+"""Inside the Transformer: a step by step walk through what the PatchTST implemented for this project from the paper
+does for one test day, from the week it reads to the forecast it makes, using its real inputs and attention. It's this
+project's own implementation, not the official PatchTST in the model comparison (src/walkthrough.py)."""
 import altair as alt
 import numpy as np
 import pandas as pd
@@ -21,12 +22,21 @@ def to_london(index):
 def load():
     try:
         inputs, attention = load_table("transformer_inputs"), load_table("transformer_attention")
-        forecasts = load_table("transformer_forecasts")[["actual", "patchtst", "patchtst_low", "patchtst_high"]]
+        forecasts = load_table("own_patchtst_forecasts")[["actual", "patchtst", "patchtst_low", "patchtst_high"]]
     except ValueError:
         return None
     inputs = inputs.set_axis(to_london(inputs.index))
     inputs["history_start"] = to_london(inputs["history_start"])
     return inputs, attention.set_axis(to_london(attention.index)), forecasts.set_axis(to_london(forecasts.index))
+
+
+def test_year_results(forecasts):
+    """Its test-year MAPE, mean absolute error, the share of actual demand inside its 80% range and the range's width."""
+    actual, middle = forecasts["actual"], forecasts["patchtst"]
+    low, high = forecasts["patchtst_low"], forecasts["patchtst_high"]
+    return {"mape": float(((middle - actual).abs() / actual).mean() * 100), "mae": float((middle - actual).abs().mean()),
+            "coverage": float(((actual >= low) & (actual <= high)).mean() * 100), "width": float((high - low).mean()),
+            "days": len(forecasts) // 48}
 
 
 def week_frame(row):
@@ -122,15 +132,29 @@ def output_chart(day_forecast):
 
 
 st.title("Inside The Transformer")
-st.caption("A step by step walk through what PatchTST, the transformer implemented and trained from scratch for this project, does to "
-           "forecast one day, using the real inputs and attention of the trained model on a test day. Pick a day, then "
-           "step through it.")
+st.caption("A step by step walk through what PatchTST, the transformer implemented from the paper and trained from scratch for this "
+           "project, does to forecast one day, using the real inputs and attention of the trained model on a test day. Pick a "
+           "day, then step through it.")
+st.info("This is this project's own implementation of PatchTST, with its own cross attention head, which shows clearly where "
+        "each of tomorrow's half hours looks in the past week. It isn't the model in the comparison: that is the official "
+        "PatchTST at its published settings, on the Gradient Boosting vs Deep Learning page.")
 
 loaded = load()
 if loaded is None:
-    st.info("No walkthrough data yet. Run src/walkthrough.py after src/train_patchtst.py.")
+    st.info("No walkthrough data yet. Run src/walkthrough.py --keep-forecasts.")
     st.stop()
 inputs, attention, forecasts = loaded
+
+st.subheader("How it did on the test year")
+results = test_year_results(forecasts)
+mape_col, mae_col, coverage_col, width_col = st.columns(4)
+mape_col.metric("Test MAPE", f"{results['mape']:.2f}%")
+mae_col.metric("Mean absolute error", f"{results['mae']:,.0f} MW")
+coverage_col.metric("In 80% range", f"{results['coverage']:.1f}%", "target 80%", delta_color="off")
+width_col.metric("Average range width", f"{results['width']:,.0f} MW")
+st.caption(f"Over the {results['days']} test days (1 September 2025 to 31 August 2026), from the earlier setup: London "
+           "weather, its own default settings, its 80% range calibrated on the calibration year. These aren't the "
+           "defaults benchmark's numbers, which compare the published models.")
 
 days = list(inputs.index)
 default = next((i for i, d in enumerate(days) if d.date() == pd.Timestamp("2026-01-05").date()), 0)
