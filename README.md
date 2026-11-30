@@ -218,7 +218,7 @@ source venv/bin/activate
 pip install -r requirements.txt
 
 docker compose up -d db        # start PostgreSQL 
-python src/ingest.py           # download demand and weather data
+python src/ingest.py           # download demand, and weather in each of the 11 regions
 python src/validate.py         # check data quality
 python src/preprocess.py       # clean, align and join
 python src/features.py         # build model features
@@ -234,20 +234,23 @@ Set `ANTHROPIC_API_KEY` to also write the daily Claude briefing. Without it, `li
 ```
 **Model comparison** Every model at its published defaults, treated the same way (`docs/decisions.md`). The deep and
 foundation models need PyTorch, which the deployed API doesn't use, so it's kept out of `requirements.txt` and the
-Docker image. PatchTST, TiDE and fine-tuned Chronos-2 train on a GPU from an exported file (`notebooks/kaggle_gpu_models.ipynb`
-and `notebooks/kaggle_tide.ipynb`):
+Docker image. PatchTST, TiDE, fine-tuned Chronos-2 and the own PatchTST (with its tuning) train on a GPU from an exported
+file (`notebooks/kaggle_gpu_models.ipynb`, `notebooks/kaggle_tide.ipynb` and `notebooks/kaggle_own_patchtst.ipynb`):
 
 ```bash
 pip install -r requirements-research.txt
-python src/walkthrough.py --keep-forecasts   # once, first: keep the own PatchTST's forecasts for Inside the Transformer
 python src/day_ahead.py                    # the weather as known at each 08:00 cutoff, for the headline scores
-python src/train_patchtst.py --skip-patchtst   # the baseline, LightGBM and Chronos-Bolt (rewrites the comparison tables)
+python src/train_patchtst.py --skip-patchtst   # the baseline and LightGBM (rewrites the comparison tables)
 python src/ridge.py                        # ridge regression on LightGBM's features
 python src/gpu_files.py --export data/gpu_input.csv.gz   # the inputs for the GPU models (three files)
-# on the GPU: PatchTST, Chronos-2 and TiDE from the exported files, then back here:
+# on the GPU: PatchTST, Chronos-2, TiDE and the own PatchTST from the exported files, then back here:
 python src/train_patchtst.py --import data/patchtst_runs.csv.gz
 python src/chronos2.py --import data/chronos2_runs.csv.gz
 python src/tide.py --import data/tide_runs.csv.gz
+python src/own_patchtst.py --import data/own_patchtst_runs.csv.gz   # the Inside the Transformer model (outside the comparison)
+python src/walkthrough.py                  # its attention and inputs for the page (needs models/own_patchtst_seed42.pt)
+python experiments/tuning/tune_lightgbm.py   # the tuning experiments (outside the comparison)
+python experiments/tuning/tune_patchtst.py --import data/own_patchtst_tuned_runs.csv.gz --study data/optuna_own_patchtst.db
 python src/ensemble.py                     # every blend of every model, chosen on the calibration year
 python src/significance.py                 # Diebold-Mariano, bootstrap intervals and the model confidence set
 python src/neso.py                         # NESO's own day-ahead forecast as a benchmark
@@ -340,21 +343,24 @@ flowchart LR
 
 | Stage | File | Purpose |
 |---|---|---|
-| Ingest | `src/ingest.py` | Downloads demand from Elexon in weekly chunks and weather from Open Meteo, retrying with increasing waits when an API is briefly unavailable |
-| Validate | `src/validate.py` | Checks for missing periods, duplicates, nulls, out of range values and date coverage |
+| Ingest | `src/ingest.py` | Downloads demand from Elexon in weekly chunks and weather from Open Meteo at a point in each of Great Britain's 11 regions, retrying with increasing waits when an API is briefly unavailable |
+| GB weather | `src/gb_weather.py`, `reference/` | The 11 regions' weather points and fixed weights (ONS mid-2023 population for temperature, wind, humidity and cloud cover; DESNZ end-2023 solar capacity for sunshine), and the weighted GB-wide average |
+| Validate | `src/validate.py` | Checks for missing periods, duplicates, nulls, out of range values, date coverage and that every region has the same unbroken weather |
 | Explore | `notebooks/exploration.ipynb` | Daily, weekly and seasonal patterns, temperature relationship, autocorrelation, holidays |
-| Preprocess | `src/preprocess.py` | Converts to UTC, fills gaps, resamples weather to half hourly, joins the sources and saves them to PostgreSQL |
+| Preprocess | `src/preprocess.py` | Converts to UTC, fills gaps, averages the regions' weather into GB-wide weather and resamples it to half hourly, joins the sources and saves them to PostgreSQL |
 | Database | `src/db.py` | Saves and loads tables in PostgreSQL; every stage after preprocessing reads and writes through it |
-| Features | `src/features.py` | Builds calendar, weather and lag features |
+| Features | `src/features.py` | Builds calendar, weather (including the 24 and 72 hour average temperatures) and lag features |
 | Train | `src/train.py` | Trains LightGBM (its 50% quantile model, at the library defaults) with a time based split and compares it with the baseline |
 | Quantiles | `src/quantiles.py` | Trains q10/q50/q90 models and calibrates the prediction intervals |
 | PatchTST | `src/patchtst.py`, `src/patchtst_official/`, `src/forecast_windows.py` | The official PatchTST at its published settings, with the official training loop and early stopping, and the forecast windows and training days every model shares |
-| Model comparison | `src/train_patchtst.py`, `src/comparison.py`, `src/gpu_files.py` | Scores the baseline, LightGBM, PatchTST and Chronos-Bolt on the same test days with three seeds averaged and the same calibration, and runs the GPU models from an exported file |
+| Model comparison | `src/train_patchtst.py`, `src/comparison.py`, `src/gpu_files.py` | Scores the baseline, LightGBM and PatchTST on the same test days with three seeds averaged and the same calibration, and runs the GPU models from an exported file |
 | Transformer figures | `src/plot_patchtst.py` | Draws a forecast week, the learning curve and the attribution heatmap into `docs/` |
-| Transformer walkthrough | `src/walkthrough.py` | Keeps the forecasts of this project's own PatchTST implementation for the dashboard's Inside the Transformer page, which walks through that model (its code is at the git tag `own-patchtst-and-tuning`) |
+| Own PatchTST | `src/own_patchtst.py` | This project's own PatchTST implementation, with a cross attention head, at its own defaults, trained on the same days, seeds and calibration as every model; outside the comparison |
+| Transformer walkthrough | `src/walkthrough.py` | Saves the own PatchTST's inputs, RevIN scaling and cross attention for every test day for the dashboard's Inside the Transformer page, and its influence figure |
+| Tuning experiments | `experiments/tuning/` | LightGBM and the own PatchTST tuned with 40 Optuna trials each on the calibration year; outside the comparison |
 | TiDE | `src/tide.py`, `src/tide_official/`, `notebooks/kaggle_tide.ipynb` | Google's official TiDE at its published settings, with the official training loop, on TensorFlow 2.10.1 |
 | Blends | `src/ensemble.py` | Every blend of every model in steps of 5%, the best on the calibration year kept |
-| Day-ahead weather | `src/day_ahead.py` | The weather forecast as known at each 08:00 cutoff, for rescoring every model without retraining |
+| Day-ahead weather | `src/day_ahead.py` | The GB-wide weather forecast as known at each 08:00 cutoff, for rescoring every model without retraining |
 | Significance and NESO | `src/significance.py`, `src/neso.py` | Diebold-Mariano tests, bootstrap intervals and the model confidence set, and NESO's own day-ahead forecast as a benchmark |
 | Ridge baseline | `src/ridge.py` | A ridge regression on LightGBM's features, at scikit-learn's default penalty, with a conformal 80% range |
 | Chronos-2 | `src/chronos2.py`, `notebooks/kaggle_gpu_models.ipynb` | Forecasts with Chronos 2 zero shot (with and without weather and calendar) and fine tuned at the library defaults, run on a GPU from an exported file |
@@ -364,7 +370,7 @@ flowchart LR
 | Spikes | `src/spikes.py` | Labels price spikes, selects features and a probability cut-off on a validation year, and compares the classifier with persistence |
 | Backtest | `src/battery_backtest.py` | Plans each day's battery schedule from a price forecast with linear programming and scores it on real prices over the test year |
 | Monitor | `src/monitor.py` | Replays the test year day by day: daily error against the baseline, interval coverage and monthly input drift, saved to PostgreSQL |
-| Live | `src/live.py` | Fetches the last 21 days of demand and a weather forecast, forecasts tomorrow, and scores earlier live forecasts once their actual demand is known |
+| Live | `src/live.py` | Fetches the last 21 days of demand and a GB-wide weather forecast, forecasts tomorrow, and scores earlier live forecasts once their actual demand is known |
 | Briefing | `src/briefing.py` | Sends the day's figures to Claude for a short english briefing, and rejects it if it contains any number not in those figures |
 | Dashboard | `dashboard/app.py` | Streamlit dashboard in two sections. Demand forecasting: a live page using LightGBM (forecasts, accuracy, coverage, drift and freshness, with alerts) and a test year page comparing gradient boosting with deep learning (sliders to try any blend of LightGBM, PatchTST and fine tuned Chronos 2, and each model's error by month), and an Inside the Transformer page that steps through one forecast day, from the input week to the attention and the forecast. Prices and trading, using LightGBM: the price forecast, spike classifier and battery backtest on the test year |
 | Evaluate | `src/evaluate.py` | MAE, RMSE, MAPE and quantile loss |
@@ -380,7 +386,7 @@ flowchart LR
 ### Data
 
 - **Demand:** Initial national demand outturn from the Elexon BMRS API, half hourly, January 2023 to September 2026 (64,316 settlement periods).
-- **Weather:** Hourly temperature, wind speed and shortwave radiation for London from the Open Meteo historical forecast API, interpolated to half hourly. These are archived weather forecasts rather than measured weather, so the model trains on the same kind of input it gets live, where the daily job uses the Open Meteo forecast API. Training on measured weather and serving on forecasts would make the model rely on weather inputs more than live forecasts can support.
+- **Weather:** Hourly temperature, wind speed, relative humidity, cloud cover and shortwave radiation at a point in each of Great Britain's 11 regions from the Open Meteo historical forecast API (its default model, best match, named in every request), averaged into GB-wide weather (temperature, wind, humidity and cloud cover weighted by population, sunshine by installed solar capacity, both fixed from figures published before the test year) and interpolated to half hourly. These are archived weather forecasts rather than measured weather, so the model trains on the same kind of input it gets live, where the daily job uses the Open Meteo forecast API. Training on measured weather and serving on forecasts would make the model rely on weather inputs more than live forecasts can support.
 - **Prices:** Market Index Price (APX/EPEX) from the Elexon BMRS API. Six missing half hours and 34 half hours with zero traded volume were filled by interpolation.
 - **Wind and solar generation:** Actual onshore wind, offshore wind and solar generation from the Elexon BMRS API. 4,383 republished duplicate rows were removed (keeping the latest version), 863 missing half-hours (longest gap 7 hours) were filled by interpolation, and 15 small negative values were set to zero.
 - **Storage:** Raw downloads are kept as CSV files, untouched. Everything from cleaning onwards is stored in PostgreSQL tables: `dataset`, `market`, `features` and `price_features`, plus `monitoring_daily` and `monitoring_drift` for the replay, `live_forecasts`, `live_briefing` and `monitoring_live` for live forecasts, `backtest_daily`, `price_forecasts`, `transformer_forecasts`, `transformer_calibration`, `transformer_training`, `transformer_influence`, `transformer_inputs`, `transformer_attention`, `ensemble_weights`, `ensemble_search` and `transformer_ablation` for the research pages.
@@ -451,14 +457,14 @@ The price model uses the demand, weather and calendar features (without `dayofye
 
 **Transformer comparison.** PatchTST sees exactly what the live job has at 08:00 the day before: the previous 7 days of demand, then a 16 hour gap, then tomorrow's weather and calendar. RevIN (reversible instance normalisation) scales each week to mean 0 and spread 1 and undoes it on the output, so the model learns the shape of demand and copes as the overall level drifts between seasons and years. The quantile head predicts the median plus two positive gaps, so its 10%, 50% and 90% forecasts can never cross. It's trained with AdamW, a warmup then cosine learning rate schedule, gradient clipping and early stopping on the calibration year, then refitted on the full training period for the best number of epochs, mirroring how the LightGBM intervals are built. On macOS, LightGBM and PyTorch each load their own OpenMP threading library and freeze or crash when both run in one process, so the comparison scores LightGBM in a separate process.
 
-**Chronos 2.** Unlike Chronos-Bolt, Chronos 2 reads covariates, so it gets the same inputs as the other models: demand up to 08:00 the day before (about three weeks of it), and the weather and calendar for the 16 hour gap and tomorrow as known future values. It forecasts the 80 half hours from 08:00 and keeps the last 48. Fine tuning mirrors PatchTST: once on data before the calibration year, whose forecasts set the conformal adjustment and the blend weights, then again on everything before the test year for the test forecasts, each stopping at its first forecast's 08:00 cutoff. A 120M parameter model needs a GPU (on a MacBook Air one step took over four minutes), so fine-tuning runs on Google Colab's free T4 GPU from an exported file, using gradient accumulation to fit in memory, and the forecasts are imported back for calibration and scoring.
+**Chronos 2.** Chronos 2 reads covariates, so it gets the same inputs as the other models: demand up to 08:00 the day before (about three weeks of it), and the weather and calendar for the 16 hour gap and tomorrow as known future values. It forecasts the 80 half hours from 08:00 and keeps the last 48. Fine tuning mirrors PatchTST: once on data before the calibration year, whose forecasts set the conformal adjustment and the blend weights, then again on everything before the test year for the test forecasts, each stopping at its first forecast's 08:00 cutoff. A 120M parameter model needs a GPU (on a MacBook Air one step took over four minutes), so fine-tuning runs on Google Colab's free T4 GPU from an exported file, using gradient accumulation to fit in memory, and the forecasts are imported back for calibration and scoring.
 
 ---
 
 ## Limitations
 
 - The archived weather forecasts are stitched together from the first hours of each forecast run, which are more accurate than the day ahead forecasts available when a real forecast is made, so the test results may still slightly overstate live accuracy. Live forecasts are scored separately on the dashboard to measure this.
-- Weather comes from London only, while national demand depends on weather across Great Britain, especially for solar.
+- Weather is sampled at one point per region, so it misses variation within each region.
 - Holidays follow the England and Wales calendar; Scotland and Northern Ireland differ.
 - MLflow runs locally only, so the weekly retraining on githubs machines isn't tracked there. Retrained models are versioned by their report in cloud storage and kept as 30 day workflow artifacts instead.
 - The price, spike and battery models are evaluated on the test year only, with actual wind, solar and demand as inputs, so their results are an upper bound (see "Why demand is the live system and prices are test year studies" above).

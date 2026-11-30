@@ -10,13 +10,25 @@ def make_raw(start, days): #helper, not test
         "demand": np.arange(len(index), dtype=float),
         "temperature_2m": 10.0,
         "wind_speed_10m": 5.0,
+        "relative_humidity_2m": 80.0,
+        "cloud_cover": 50.0,
         "shortwave_radiation": 0.0,
     }, index=index)
 
-def test_no_missing_values_and_wind_dropped():
+def test_no_missing_values_and_every_weather_input_kept():
     out = build_features(make_raw("2024-01-08", 14))
     assert out.isna().sum().sum() == 0
-    assert "wind_speed_10m" not in out.columns
+    assert {"wind_speed_10m", "relative_humidity_2m", "cloud_cover", "temperature_24h", "temperature_72h"} <= set(out)
+
+
+def test_recent_temperatures_average_the_last_day_and_the_last_three_days():
+    raw = make_raw("2024-01-08", 14)
+    raw["temperature_2m"] = np.arange(len(raw), dtype=float)
+    out = build_features(raw)
+    t = out.index[0]
+    position = raw.index.get_loc(t)
+    assert out.loc[t, "temperature_24h"] == raw["temperature_2m"].iloc[position - 47:position + 1].mean()
+    assert out.loc[t, "temperature_72h"] == raw["temperature_2m"].iloc[position - 143:position + 1].mean()
 
 def test_period_runs_1_to_48():
     out = build_features(make_raw("2024-01-08", 14))

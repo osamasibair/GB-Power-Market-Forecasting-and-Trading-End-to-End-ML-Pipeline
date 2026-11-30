@@ -258,16 +258,3 @@ def fit_published(df, last, verbose=False, **settings):
     final = PatchTSTForecaster(**settings).fit(df, starts, stop_after=first.best_epochs, verbose=verbose)
     final.valid_losses = first.valid_losses
     return final
-
-
-def chronos_forecast(df, starts, pipeline):
-    """Zero shot forecasts from a pretrained Chronos model given only past demand, cut off at the same time as the
-    others, reading as much history as the model's own default context length (2048 half hours for Chronos-Bolt)."""
-    context = pipeline.model.config.chronos_config["context_length"]
-    demand = df["demand"].to_numpy(dtype=np.float32)
-    out = []
-    for chunk in np.array_split(starts, max(1, len(starts) // 64)):
-        inputs = [torch.from_numpy(demand[max(0, s - gap_steps - context):s - gap_steps]) for s in chunk]
-        predicted, _ = pipeline.predict_quantiles(inputs, prediction_length=gap_steps + horizon, quantile_levels=list(quantiles))
-        out.append(predicted[:, gap_steps:, :].numpy())
-    return sort_quantiles(np.concatenate(out))

@@ -1,38 +1,58 @@
-"""Tune LightGBM's settings with optuna, with the same budget and rules as PatchTST (src/tune_patchtst.py), so the
-comparison between gradient boosting and deep learning is fair: 40 trials, chosen on the calibration year only, so the
-test year stays unseen. Each trial trains on the data before the calibration year and is scored by its MAPE on the
-calibration year's forecast days. The first trial is the current settings in src/train.py, so the gain from tuning is
-visible. LightGBM trains in seconds, so trials aren't pruned.
+"""Tuning experiment, outside the model comparison: LightGBM tuned with Optuna, 40 trials (the number of trees, learning
+rate, leaves, minimum rows per leaf, row and column sampling and L2 penalty), chosen on the calibration year only, so
+the test year stays unseen. Each trial trains LightGBM's 50% quantile model (its middle forecast, as in the comparison)
+on the training days before the calibration year (the same days every model trains on) and is scored by its MAPE on
+the calibration year's forecast days. The first trial is LightGBM at its library defaults, the comparison's version, so
+the gain from tuning is visible. LightGBM trains in seconds, so trials aren't pruned.
 
-The study is saved in models/optuna_lightgbm.db, so it can be stopped with Ctrl+C and resumed by running this again,
-and the best settings are written to models/lightgbm_tuned.json. The tuned settings are then trained with three random
-seeds, with the same 80% range as LightGBM in src/train_patchtst.py (q10 and q90 models with the tuned settings,
-calibrated on the calibration year). The seed 42 forecasts are added to transformer_forecasts and
-transformer_calibration as lightgbm_tuned, so run src/train_patchtst.py first (it rewrites those tables), then this.
-    python src/tune_lightgbm.py"""
+The tuned settings are then trained exactly as the comparison trains LightGBM (src/train_patchtst.py): its 10%, 50% and
+90% quantile models, three seeds averaged, trained before the calibration year to calibrate the range and before the
+test year to forecast it, scored with both weathers. The results go to the lightgbm_tuned_forecasts table, apart from
+the comparison's tables.
+
+The study is saved in models/optuna_lightgbm_gb.db, so it can be stopped with Ctrl+C and resumed by running this again,
+and the best settings are written to models/lightgbm_tuned.json. Run after src/train_patchtst.py:
+    python experiments/tuning/tune_lightgbm.py"""
 import argparse
 import json
+import sys
 import warnings
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 import lightgbm as lgb
 import numpy as np
 import optuna
 
+from comparison import (
+    calibrated,
+    column,
+    print_scores,
+    rows,
+    scored,
+    seed_average,
+    training_rows,
+)
 from evaluate import metrics
-from quantiles import calibration_start, quantiles
-from train import features, split_date, target
+from forecast_windows import (
+    calibration_start,
+    day_windows,
+    seeds,
+    split_date,
+)
+from train import features, target
 
 models = Path("models")
 docs = Path("docs")
 tuned_path = models / "lightgbm_tuned.json"
-storage = f"sqlite:///{models / 'optuna_lightgbm.db'}"
-seeds = [42, 1, 2]
+storage = f"sqlite:///{models / 'optuna_lightgbm_gb.db'}"
+table = "lightgbm_tuned_forecasts"
 warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
-# the settings src/train.py uses: LightGBM's defaults, apart from the number of trees and the learning rate
-defaults = {"n_estimators": 500, "learning_rate": 0.05, "num_leaves": 31, "min_child_samples": 20,
+# LightGBM's library defaults, the comparison's version: the first trial
+defaults = {"n_estimators": 100, "learning_rate": 0.1, "num_leaves": 31, "min_child_samples": 20,
             "subsample": 1.0, "colsample_bytree": 1.0, "reg_lambda": 0.0}
-search = list(defaults)
+quantiles = (0.1, 0.5, 0.9)
 
 
 def suggest(trial):
@@ -48,48 +68,32 @@ def suggest(trial):
     }
 
 
-def make_model(settings, seed=42, quantile=None):
-    """A LightGBM model with `settings`. Bagging happens every iteration, which does nothing when subsample is 1."""
-    extra = {"objective": "quantile", "alpha": quantile} if quantile is not None else {}
-    return lgb.LGBMRegressor(**settings, **extra, subsample_freq=1, random_state=seed, verbose=-1)
+def make_model(settings, quantile, seed=42):
+    """LightGBM's `quantile` model with `settings`. Bagging happens every iteration, which does nothing when subsample
+    is 1, so the defaults give the comparison's LightGBM."""
+    return lgb.LGBMRegressor(objective="quantile", alpha=quantile, **settings, subsample_freq=1, random_state=seed,
+                             verbose=-1)
 
 
-def calibration_mape(settings, fit_part, calib, seed=42):
-    model = make_model(settings, seed).fit(fit_part[features], fit_part[target])
+def calibration_mape(settings, fit_part, calib):
+    model = make_model(settings, 0.5).fit(fit_part[features], fit_part[target])
     return float(metrics(calib[target].to_numpy(), model.predict(calib[features]))["mape"])
 
 
-def objective(trial, fit_part, calib):
-    return calibration_mape(suggest(trial), fit_part, calib)
+def tuned_runs(df, days, settings):
+    """The tuned settings trained as the comparison trains LightGBM: {weather: (calib runs, test runs)}, each seed's
+    10%, 50% and 90% forecasts, trained before the calibration year for it and before the test year for the test
+    year. `days` is {weather: (calibration rows, test rows)}."""
+    def fit(part, seed):
+        return {q: make_model(settings, q, seed).fit(part[features], part[target]) for q in quantiles}
 
+    early = [fit(training_rows(df, calibration_start), seed) for seed in seeds]
+    final = [fit(training_rows(df, split_date), seed) for seed in seeds]
 
-def tuned_forecasts(df, calib, test, settings, seed, calibration_start=calibration_start, split_date=split_date):
-    """The tuned model's forecasts and 80% range on the calibration and test years, made exactly like LightGBM's in
-    src/train_patchtst.py: fitted before the calibration year to forecast it and calibrate the range, then refitted on
-    everything before the test year to forecast that."""
-    from train_patchtst import conformal_adjustment
+    def forecasts(fitted, part):
+        return np.stack([np.stack([f[q].predict(part[features]) for q in quantiles], axis=-1) for f in fitted])
 
-    early_train = df[df.index < calibration_start]
-    train = df[df.index < split_date]
-
-    def fit(part):
-        point = make_model(settings, seed).fit(part[features], part[target])
-        q = {q: make_model(settings, seed, q).fit(part[features], part[target]) for q in quantiles if q != 0.5}
-        return point, q
-
-    early_point, early_q = fit(early_train)
-    early = early_point.predict(calib[features])
-    early_low, early_high = early_q[0.1].predict(calib[features]), early_q[0.9].predict(calib[features])
-    adjustment = conformal_adjustment(calib[target].to_numpy(), early_low, early_high)
-    final_point, final_q = fit(train)
-    point = final_point.predict(test[features])
-    low = np.minimum(final_q[0.1].predict(test[features]) - adjustment, point)
-    high = np.maximum(final_q[0.9].predict(test[features]) + adjustment, point)
-    return {
-        "calibration": {"lightgbm_tuned": early, "lightgbm_tuned_low": np.minimum(early_low - adjustment, early),
-                        "lightgbm_tuned_high": np.maximum(early_high + adjustment, early)},
-        "forecasts": {"lightgbm_tuned": point, "lightgbm_tuned_low": low, "lightgbm_tuned_high": high},
-    }
+    return {w: (forecasts(early, calib), forecasts(final, test)) for w, (calib, test) in days.items()}
 
 
 def describe(trial):
@@ -100,29 +104,30 @@ def describe(trial):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--trials", type=int, default=40, help="how many finished trials to reach in total (default 40, the same budget as PatchTST)")
+    parser.add_argument("--trials", type=int, default=40, help="how many finished trials to reach in total (default 40)")
     args = parser.parse_args()
 
-    from chronos2 import add_columns, scored
+    import pandas as pd
+
+    from day_ahead import day_rows
     from db import load_table, save_table
-    from forecast_windows import day_windows
     from tracking import log_run
-    from train_patchtst import rows
 
     df = load_table("features")
-    calib = df.iloc[rows(day_windows(df.index, calibration_start, split_date))]
-    test = df.iloc[rows(day_windows(df.index, split_date))]
-    fit_part = df[df.index < calibration_start]
+    calib_days, test_days = day_windows(df.index, calibration_start, split_date), day_windows(df.index, split_date)
+    calib, test = df.iloc[rows(calib_days)], df.iloc[rows(test_days)]
+    fit_part = training_rows(df, calibration_start)
 
     models.mkdir(exist_ok=True)
-    study = optuna.create_study(study_name="lightgbm", storage=storage, load_if_exists=True, direction="minimize",
-                                sampler=optuna.samplers.TPESampler(seed=42))
+    study = optuna.create_study(study_name="lightgbm-gb-weather", storage=storage, load_if_exists=True,
+                                direction="minimize", sampler=optuna.samplers.TPESampler(seed=42))
     if not study.trials:
         study.enqueue_trial(defaults)
     done_before = sum(t.state == optuna.trial.TrialState.COMPLETE for t in study.trials)
-    print(f"tuning on {len(fit_part):,} half hours before {calibration_start}, scored on {len(calib) // 48} calibration days")
+    print(f"tuning on {len(fit_part):,} half hours before {calibration_start}, scored on {len(calib_days)} calibration days")
     try:
-        study.optimize(lambda trial: objective(trial, fit_part, calib), n_trials=max(args.trials - done_before, 0))
+        study.optimize(lambda trial: calibration_mape(suggest(trial), fit_part, calib),
+                       n_trials=max(args.trials - done_before, 0))
     except KeyboardInterrupt:
         print("\nstopped, keeping the trials finished so far (run again to continue)")
 
@@ -131,40 +136,43 @@ if __name__ == "__main__":
         raise SystemExit("no finished trials yet")
     print(f"\n{len(done)} finished trials")
     print(f"{'trial':>5} {'MAPE':>7} {'trees':>6} {'lr':>7} {'leaves':>6} {'min child':>9} {'subsample':>9} {'columns':>8} {'lambda':>7}")
-    print(describe(study.trials[0]) + "   <- current settings")
+    print(describe(study.trials[0]) + "   <- library defaults (the comparison's LightGBM)")
     for trial in sorted(done, key=lambda t: t.value)[:5]:
         print(describe(trial))
-
     best = study.best_trial
     tuned_path.write_text(json.dumps(best.params, indent=2) + "\n")
-    print(f"\nbest: trial {best.number}, calibration MAPE {best.value:.2f}% vs {study.trials[0].value:.2f}% now, "
-          f"saved its settings to {tuned_path}")
+    print(f"\nbest: trial {best.number}, calibration MAPE {best.value:.2f}% vs {study.trials[0].value:.2f}% at the "
+          f"defaults, saved its settings to {tuned_path}")
 
-    print(f"\ntraining the tuned settings with seeds {', '.join(map(str, seeds))} (point, q10 and q90 models, twice each)")
-    forecasts_table = load_table("transformer_forecasts")
-    calibration_table = load_table("transformer_calibration")
-    runs = {}
-    for seed in seeds:
-        result = tuned_forecasts(df, calib, test, best.params, seed)
-        if seed == seeds[0]:
-            first = result
-        runs[seed] = scored(add_columns(forecasts_table, result["forecasts"]), ["lightgbm_tuned"])["lightgbm_tuned"]
-        m = runs[seed]
-        print(f"  seed {seed:>2}: test MAPE {m['mape']:.2f}%, coverage {m['coverage']:.1f}%, width {m['width']:.0f} MW")
+    try:
+        weather = load_table("day_ahead_weather")
+    except ValueError:
+        weather = None
+    days = {"archive": (calib, test)}
+    if weather is not None:
+        days["day_ahead"] = (day_rows(df, calib_days, weather)[0], day_rows(df, test_days, weather)[0])
+    print(f"\ntraining the tuned settings with seeds {', '.join(map(str, seeds))} (10%, 50% and 90% models, twice each)")
+    runs = tuned_runs(df, days, best.params)
+    actual_calib, actual_test = calib[target].to_numpy(), test[target].to_numpy()
+    out = {"actual": actual_test}
+    for w, (calib_runs, test_runs) in runs.items():
+        _, test_columns, _ = calibrated(column("lightgbm_tuned", w), seed_average(calib_runs), seed_average(test_runs),
+                                        actual_calib)
+        out.update(test_columns)
+        mapes = [metrics(actual_test, run[:, 1])["mape"] for run in test_runs]
+        print(f"  {column('lightgbm_tuned', w)}: test MAPE by seed {', '.join(f'{m:.2f}%' for m in mapes)}")
+    tuned = pd.DataFrame(out, index=test.index)
+    save_table(tuned, table)
+    print(f"saved {table}")
 
-    forecasts_table = add_columns(forecasts_table, first["forecasts"])
-    calibration_table = add_columns(calibration_table, first["calibration"])
-    save_table(forecasts_table, "transformer_forecasts")
-    save_table(calibration_table, "transformer_calibration")
-    print("added lightgbm_tuned (seed 42) to transformer_forecasts and transformer_calibration")
-
-    mapes = [runs[s]["mape"] for s in seeds]
-    everything = scored(forecasts_table, ["baseline", "lightgbm", "lightgbm_tuned"])
-    print(f"\n{'model':15} {'MAE':>7} {'RMSE':>7} {'MAPE':>7} {'in range':>9} {'width':>8}")
-    for name, m in everything.items():
-        interval = f"{m['coverage']:8.1f}% {m['width']:6.0f} MW" if "coverage" in m else f"{'-':>9} {'-':>8}"
-        print(f"{name:15} {m['mae']:7.0f} {m['rmse']:7.0f} {m['mape']:6.2f}% {interval}")
-    print(f"\ntuned LightGBM over {len(seeds)} seeds: test MAPE {np.mean(mapes):.2f}% ± {np.std(mapes, ddof=1):.2f}")
+    keys = [column(m, w) for w in runs for m in ("lightgbm", "lightgbm_tuned")]
+    try:
+        comparison = load_table("transformer_forecasts")
+        both = tuned.join(comparison.drop(columns="actual"), how="left")
+    except ValueError:
+        both = tuned
+    results = scored(both, keys)
+    print_scores(results)
 
     if len(done) >= 5:
         import matplotlib.pyplot as plt
@@ -178,7 +186,6 @@ if __name__ == "__main__":
         print("saved docs/lightgbm_tuning.png")
 
     log_run(experiment="demand-lightgbm-tuning", params=best.params,
-            metrics={"calibration_mape": best.value, "default_calibration_mape": study.trials[0].value, "trials": len(done),
-                     "test_mape": everything["lightgbm_tuned"]["mape"], "test_mape_mean": float(np.mean(mapes)),
-                     "test_mape_std": float(np.std(mapes, ddof=1)), "test_coverage": everything["lightgbm_tuned"]["coverage"]},
+            metrics={"calibration_mape": best.value, "default_calibration_mape": study.trials[0].value,
+                     "trials": len(done), **{f"{k}_{m}": v for k, r in results.items() for m, v in r.items()}},
             files=[tuned_path])

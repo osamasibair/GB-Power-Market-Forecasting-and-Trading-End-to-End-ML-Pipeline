@@ -26,7 +26,6 @@ from forecast_windows import (
 from patchtst import (
     PatchTST,
     PatchTSTForecaster,
-    chronos_forecast,
     defaults,
     fit_published,
     official,
@@ -334,32 +333,13 @@ def test_covariate_columns_without_weather_keep_only_the_calendar():
     def kept(columns):
         return [names[i] for i in columns]
 
-    assert kept(covariate_columns(True)) == names and len(names) == 5 + 6
+    assert kept(covariate_columns(True)) == names and len(names) == 10 + 6
     assert kept(covariate_columns(False)) == ["is_holiday", "is_christmas"] + names[-6:]
 
 
 def test_covariates_include_sin_and_cos_of_the_calendar():
     df = make_features(days=10)
-    assert covariate_matrix(df).shape == (len(df), 5 + 2 * 3)
-
-
-def test_chronos_bolt_reads_its_own_default_context_before_the_cutoff_and_keeps_the_forecast_day():
-    class FakePipeline:
-        model = type("M", (), {"config": type("C", (), {"chronos_config": {"context_length": 500}})()})()
-
-        def predict_quantiles(self, inputs, prediction_length, quantile_levels):
-            self.lengths = [len(x) for x in inputs]
-            self.last_values = [float(x[-1]) for x in inputs]
-            values = torch.arange(prediction_length, dtype=torch.float32)
-            return values[None, :, None].repeat(len(inputs), 1, len(quantile_levels)), None
-
-    df = make_features(days=40)
-    starts = day_windows(df.index)[-3:]
-    pipeline = FakePipeline()
-    out = chronos_forecast(df, starts, pipeline)
-    assert out.shape == (3, horizon, 3) and out[0, 0, 0] == gap_steps
-    assert pipeline.lengths == [500] * 3
-    assert pipeline.last_values[-1] == pytest.approx(df["demand"].iloc[starts[-1] - gap_steps - 1])
+    assert covariate_matrix(df).shape == (len(df), 10 + 2 * 3)
 
 
 def test_the_day_ahead_weather_changes_only_the_weather_inputs_of_the_forecast():

@@ -23,6 +23,8 @@ raw = pd.DataFrame({
     "demand": 30000 + 5000 * np.sin((hours - 6) / 24 * 2 * np.pi) + noise,
     "temperature_2m": 15 + 5 * np.sin((hours - 9) / 24 * 2 * np.pi),
     "wind_speed_10m": 5.0,
+    "relative_humidity_2m": 80.0,
+    "cloud_cover": 50.0,
     "shortwave_radiation": np.clip(600 * np.sin((hours - 6) / 12 * np.pi), 0, None),
 }, index=index)
 df = build_features(raw)

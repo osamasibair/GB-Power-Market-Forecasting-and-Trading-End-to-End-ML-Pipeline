@@ -1,3 +1,2 @@
-# kept exactly as published or as they ran, so they are not linted: the official PatchTST and TiDE files, and the
-# earlier tuning experiments (copied unchanged from commit ca8e3df)
-extend-exclude = ["src/patchtst_official", "src/tide_official", "experiments/tuning"]
+# kept exactly as published, so they are not linted: the official PatchTST and TiDE files
+extend-exclude = ["src/patchtst_official", "src/tide_official"]

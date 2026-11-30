@@ -17,7 +17,8 @@ from tracking import log_run
 
 models = Path("models")
 
-features = ["temperature_2m", "hdd", "period", "dayofweek", "dayofyear", "is_holiday", "demand_lag_recent", "demand_lag_336", "demand_roll_96", "shortwave_radiation", "is_christmas",]
+features = ["temperature_2m", "hdd", "period", "dayofweek", "dayofyear", "is_holiday", "demand_lag_recent", "demand_lag_336", "demand_roll_96", "shortwave_radiation", "is_christmas",
+            "wind_speed_10m", "relative_humidity_2m", "cloud_cover", "temperature_24h", "temperature_72h"]
 target = "demand"
 
 def train_model(train, seed=42):

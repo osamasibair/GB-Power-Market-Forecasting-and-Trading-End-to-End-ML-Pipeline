@@ -1,5 +1,5 @@
-"""Start the model comparison on the same test days: the same-time-last-week baseline, LightGBM, the official PatchTST and
-the pretrained Chronos-Bolt (zero shot), each at its published defaults, so the comparison is about the models alone.
+"""Start the model comparison on the same test days: the same-time-last-week baseline, LightGBM and the official
+PatchTST, each at its published defaults, so the comparison is about the models alone.
 This rewrites the transformer_forecasts and transformer_calibration tables; the other models are added to them after
 (src/ridge.py, src/chronos2.py, src/tide.py).
 
@@ -10,7 +10,7 @@ same way (src/comparison.py). PatchTST is trained as published, with early stopp
 LightGBM is scored in a separate process that never loads pytorch, so each library brings its own openmp threading
 library: on macOS having both in one process makes it crash or freeze.
     python src/train_patchtst.py                     # everything here (PatchTST is slow without a GPU)
-    python src/train_patchtst.py --skip-patchtst     # the baseline, LightGBM and Chronos-Bolt only
+    python src/train_patchtst.py --skip-patchtst     # the baseline and LightGBM only
 PatchTST on a GPU machine without the database (see src/gpu_files.py):
     python src/train_patchtst.py --from-file gpu_input.csv.gz --to-file patchtst_runs.csv.gz   # on the GPU
     python src/train_patchtst.py --import patchtst_runs.csv.gz                                  # here"""
@@ -36,7 +36,6 @@ from comparison import (
 from forecast_windows import day_windows, seeds
 
 models = Path("models")
-chronos_model = "amazon/chronos-bolt-small"
 
 
 def lightgbm_part():
@@ -117,20 +116,6 @@ def patchtst_runs(df, calib_days, test_days, calibration_start, split_date, weat
     return {name: (np.stack(calib), np.stack(test)) for name, (calib, test) in runs.items()}, curve
 
 
-def chronos(df, calib_days, test_days):
-    try:
-        import torch
-        from chronos import BaseChronosPipeline
-
-        from patchtst import chronos_forecast
-    except ImportError:
-        print("chronos forecasting isnt installed, so the Chronos-Bolt comparison is skipped")
-        return None
-    print(f"chronos: forecasting {len(calib_days) + len(test_days)} days with {chronos_model}")
-    pipeline = BaseChronosPipeline.from_pretrained(chronos_model, device_map="cpu", torch_dtype=torch.float32)
-    return chronos_forecast(df, calib_days, pipeline).reshape(-1, 3), chronos_forecast(df, test_days, pipeline).reshape(-1, 3)
-
-
 def table(index, actual, forecasts):
     """Every model's forecasts in one table, for the dashboard and the blends."""
     return pd.DataFrame({"actual": actual, **forecasts}, index=index)
@@ -165,7 +150,6 @@ def save_patchtst(runs, curve):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--skip-chronos", action="store_true", help="don't run the pretrained Chronos-Bolt comparison")
     parser.add_argument("--skip-patchtst", action="store_true", help="don't train PatchTST here (train it on a GPU)")
     parser.add_argument("--from-file", metavar="FILE", help="on the GPU machine: train PatchTST from an exported file")
     parser.add_argument("--to-file", metavar="FILE", default="patchtst_runs.csv.gz", help="where --from-file saves the forecasts")
@@ -204,7 +188,7 @@ if __name__ == "__main__":
         curve = pd.read_csv(curve_file, index_col=0)["loss"].to_numpy() if curve_file.exists() else []
         save_patchtst(read_all(args.import_file, calib_index, test_index), curve)
         print_scores(scored(load_table("transformer_forecasts"), [column(m, w) for w in ("archive", "day_ahead")
-                                                                  for m in ("baseline", "lightgbm", "chronos", "patchtst")]))
+                                                                  for m in ("baseline", "lightgbm", "patchtst")]))
         raise SystemExit
 
     from db import save_table
@@ -225,13 +209,6 @@ if __name__ == "__main__":
     forecasts, calibration = dict(first["forecasts"]), dict(first["calibration"])
     weather = load_day_ahead()
     weathers = ["archive"] + (["day_ahead"] if weather is not None else [])
-    if not args.skip_chronos:
-        bolt = chronos(df, calib_days, test_days)
-        if bolt is not None:
-            for name in weathers:  # Chronos-Bolt reads only demand, so its forecasts are the same with either weather
-                calib_columns, test_columns, _ = calibrated(column("chronos", name), *bolt, actual_calib)
-                forecasts.update(test_columns)
-                calibration.update(calib_columns)
     save_table(table(df.index[rows(test_days)], actual_test, forecasts), "transformer_forecasts")
     save_table(table(df.index[rows(calib_days)], actual_calib, calibration), "transformer_calibration")
     print("saved transformer_forecasts and transformer_calibration")
@@ -243,7 +220,7 @@ if __name__ == "__main__":
     from tracking import log_run
 
     results = scored(load_table("transformer_forecasts"), [column(m, w) for w in weathers
-                                                           for m in ("baseline", "lightgbm", "chronos", "patchtst")])
+                                                           for m in ("baseline", "lightgbm", "patchtst")])
     print_scores(results)
     log_run(
         experiment="demand-patchtst",

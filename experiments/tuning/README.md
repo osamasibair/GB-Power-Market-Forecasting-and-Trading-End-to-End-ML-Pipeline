@@ -1,28 +1,24 @@
-# Tuning experiments (earlier setup)
+# Tuning experiments
 
-Two Optuna searches from before the model comparison moved to published defaults, kept to show the tuning: they are
-not part of the comparison or its headline results, which use every model at its published defaults
-(`docs/decisions.md`).
+Two Optuna searches, kept to show the tuning: they are not part of the model comparison or its headline results, which
+use every model at its published defaults (`docs/decisions.md`). Both run on the same data as everything else (GB-wide
+weather, the same training days, calibration year and test year), and their tuned settings are trained and scored the
+same way as the default versions: three seeds, both weathers, the same conformal calibration.
 
 - `tune_lightgbm.py`: LightGBM, 40 Optuna trials (number of trees, learning rate, leaves, minimum rows per leaf, row and
-  column sampling, L2 penalty), scored on the calibration year only, starting from its earlier hand-set settings (500
-  trees, learning rate 0.05). It cut calibration-year error by 3.6% (4.74% to 4.57% MAPE) but test-year error by only
-  1% (5.08% to 5.03%).
-- `tune_patchtst.py`: this project's own PatchTST implementation (`own_patchtst.py`, with its cross attention head), 40
-  Optuna trials (learning rate, weight decay, dropout, model size, layers, patch length, batch size, lags) on the
-  calibration year with median pruning. The winner cut calibration-year error by 7% but matched the defaults on the
-  test year (5.61% ± 0.07 vs 5.58% ± 0.10 over three seeds), and it relied mostly on the demand 2 and 7 days before,
-  as LightGBM does. `ablation.py` holds the helpers it uses.
-
-Both show the same thing: comparing 40 settings on one year picks partly the setting that suits that year. Figures:
-`docs/lightgbm_tuning.png` and `docs/patchtst_tuning.png`.
-
-These files are copied unchanged from commit `ca8e3df` (where `own_patchtst.py` is `src/patchtst.py`), and they run with
-the code there, not with the current pipeline:
+  column sampling, L2 penalty), scored on the calibration year only, starting from its library defaults (the
+  comparison's LightGBM). Runs on the Mac in about 20 to 40 minutes. Results: the `lightgbm_tuned_forecasts` table and
+  `docs/lightgbm_tuning.png`.
+- `tune_patchtst.py`: this project's own PatchTST implementation (`src/own_patchtst.py`, with its cross attention
+  head), 40 Optuna trials (learning rate, weight decay, dropout, model size, layers, patch length, batch size, lags) on
+  the calibration year with median pruning, starting from its own defaults (the Inside the Transformer page's model).
+  Needs a GPU, so it runs from the exported file (`notebooks/kaggle_own_patchtst.ipynb`). Results: the
+  `own_patchtst_tuned_forecasts` table and `docs/patchtst_tuning.png`.
 
 ```bash
-git checkout ca8e3df
-python src/tune_lightgbm.py
-python src/tune_patchtst.py --trials 40
-git checkout plan-f
+python experiments/tuning/tune_lightgbm.py
+python experiments/tuning/tune_patchtst.py --import data/own_patchtst_tuned_runs.csv.gz --study data/optuna_own_patchtst.db
 ```
+
+The earlier version of both experiments, on London weather, is at the git tag `own-patchtst-and-tuning` (commit
+`ca8e3df`).

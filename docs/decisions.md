@@ -10,10 +10,12 @@ so the comparison is about the models alone. Approved 30 Nov 2026.
   Google's official TiDE code (google-research, commit 215d34f), both at their published ETTm1 settings, ETTm1 being
   the published dataset closest to this one; Chronos-2's library fine-tuning defaults (chronos-forecasting 2.3.2: full
   fine-tuning, 1000 steps, learning rate 1e-6, batches of 256 series, the model's own context length); the zero shot
-  Chronos-2 and Chronos-Bolt at their own default context lengths. Nothing is searched for any model.
-- **The same inputs.** Every model gets the same weather and calendar inputs and nothing else. TiDE's US holiday
-  features are off (its library default; its ETTm1 script turns them on). TiDE's built-in date features stay: they are
-  part of the model and carry the same calendar information.
+  Chronos-2 at its own default context length. Nothing is searched for any model.
+- **The same inputs.** Every model gets the same weather and calendar inputs and nothing else. The weather is GB-wide
+  (src/gb_weather.py): temperature, heating degree-days, sunshine, wind speed, humidity, cloud cover and the 24 and 72
+  hour average temperatures, all from Open-Meteo's default model (best match) in training, rescoring and live. TiDE's
+  US holiday features are off (its library default; its ETTm1 script turns them on). TiDE's built-in date features
+  stay: they are part of the model and carry the same calendar information.
 - **The same middle forecast.** Every model's middle forecast is its median (50% quantile), trained with the pinball
   loss, LightGBM included (its 50% quantile model, in the comparison and in production).
 - **The same training days.** Every model that learns from the data trains on targets from 24 January 2023 (the first
@@ -66,15 +68,18 @@ so the comparison is about the models alone. Approved 30 Nov 2026.
 
 ## Shown outside the comparison
 
-- **The tuning experiments** from the earlier setup: LightGBM and this project's own PatchTST implementation, each
-  searched with 40 Optuna trials on the calibration year. Reported in their own README section, not in the comparison
-  or the headlines; the code is at the git tag `own-patchtst-and-tuning` (commit ca8e3df).
-- **The Inside the Transformer page** walks through this project's own PatchTST implementation at its own default
-  settings, labelled as such: its cross attention head shows where each of tomorrow's half hours looks, which the
-  official model can't. The comparison, the blends and the live system use the official PatchTST.
-- **GB-wide weather** is left for after step 3's core, if there's time.
+Every model in the project, in the comparison or not, trains on the same data (the GB-wide weather), on the same
+training days, with three seeds, both weathers and the same calibration.
+
+- **The tuning experiments** (experiments/tuning/): LightGBM and this project's own PatchTST implementation, each
+  searched with 40 Optuna trials on the calibration year, starting from their defaults. Reported in their own README
+  section, not in the comparison or the headlines. The earlier version, on London weather, is at the git tag
+  `own-patchtst-and-tuning` (commit ca8e3df).
+- **The Inside the Transformer page** walks through this project's own PatchTST implementation (src/own_patchtst.py)
+  at its own default settings, labelled as such: its cross attention head shows where each of tomorrow's half hours
+  looks, which the official model can't. The comparison, the blends and the live system use the official PatchTST.
 
 ## Not in this comparison
 
-Tuning (equal tuning of every model is the separate research project), a second validation year, chosen lookbacks,
-GB-wide weather and more than one test year.
+Tuning, a second validation year, chosen lookbacks and more than one test year. Chronos-Bolt is left out: Chronos-2
+is its successor and its demand-only version already shows a foundation model without weather.

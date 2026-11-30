@@ -98,12 +98,13 @@ def learning_curve(losses):
 
 def influence(df, model, starts):
     """Mean absolute gradient of each of tomorrow's 48 median forecasts with respect to each of the 336 past values:
-    how many MW the forecast moves per MW change in that past half hour."""
+    how many MW the forecast moves per MW change in that past half hour. Works for the official PatchTST and this
+    project's own (src/own_patchtst.py), whose forecasts end with the forecast day's 48 half hours."""
     import torch
 
     history, future, _ = model.tensors(df, starts)
     history.requires_grad_(True)
-    median = model.net(history, future)[:, gap_steps:, 1]  # the forecast day's 48 median forecasts
+    median = model.net(history, future)[:, -horizon:, 1]  # the forecast day's 48 median forecasts
     grads = np.zeros((horizon, history_steps))
     for step in range(horizon):
         (gradient,) = torch.autograd.grad(median[:, step].sum(), history, retain_graph=True)
@@ -119,7 +120,7 @@ def influence_table(grads):
         "influence": grads.ravel(),
     })
 
-def influence_plot(grads):
+def influence_plot(grads, path=docs / "patchtst_influence.png"):
     first = -(gap_steps + history_steps) / 2
     last = -gap_steps / 2
     fig, (top, bottom) = plt.subplots(2, 1, figsize=(10, 5.6), dpi=150, sharex=True,
@@ -145,7 +146,7 @@ def influence_plot(grads):
     labels = [f"{-int(t) // 24} day{'s' if t < -24 else ''} before" for t in ticks]
     bottom.set_xticks(ticks, labels)
     bottom.set_xlabel("Past demand, by time before tomorrow's midnight (history ends 16 hours before)", color=muted, fontsize=9)
-    fig.savefig(docs / "patchtst_influence.png", bbox_inches="tight")
+    fig.savefig(path, bbox_inches="tight")
     plt.close(fig)
 
 

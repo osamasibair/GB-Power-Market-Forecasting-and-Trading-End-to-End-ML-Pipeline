@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 weights = np.round(np.arange(0, 1.0001, 0.05), 2)  # the shares the dashboard's sliders move in
-candidates = ["lightgbm", "ridge", "patchtst", "tide", "chronos", "chronos2", "chronos2_covariates", "chronos2_finetuned"]
+candidates = ["lightgbm", "ridge", "patchtst", "tide", "chronos2", "chronos2_covariates", "chronos2_finetuned"]
 steps = 20  # weights in steps of 1/20 = 5%
 
 

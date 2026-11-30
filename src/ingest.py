@@ -1,4 +1,5 @@
-"""Fetching raw demand and weather data from public APIs."""
+"""Fetching raw demand and weather data from public APIs. The weather is fetched at a point in each of the 11 regions
+of Great Britain and averaged into GB-wide weather later (src/gb_weather.py)."""
 
 import os
 import time
@@ -8,6 +9,10 @@ import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
+from gb_weather import regions as weather_points
+from gb_weather import variables as weather_variables
+from gb_weather import weather_model
 
 raw = Path("data/raw")
 elexon = "https://data.elexon.co.uk/bmrs/api/v1/demand/outturn"
@@ -40,18 +45,32 @@ def fetch_weather(start, end, lat=51.5072, lon=-0.1276):
         "longitude": lon,
         "start_date": start,
         "end_date": end,
-        "hourly": "temperature_2m,wind_speed_10m,shortwave_radiation",
+        "hourly": ",".join(weather_variables),
+        "models": weather_model,
         "timezone": "UTC",
     }
     response = session.get(weather, params=query, timeout=60)
     response.raise_for_status()
     return pd.DataFrame(response.json()["hourly"])
 
+def fetch_weather_points(fetch, **dates):
+    """Weather at every region's point (see gb_weather.py), one block of rows per region, using `fetch`
+    (fetch_weather or fetch_weather_forecast) with the given dates."""
+    frames = []
+    for point in weather_points.itertuples():
+        frame = fetch(lat=point.latitude, lon=point.longitude, **dates)
+        frame.insert(1, "region", point.region)
+        frames.append(frame)
+        print(f"weather: {point.region} ({point.city})")
+        time.sleep(0.5)
+    return pd.concat(frames, ignore_index=True)
+
 def fetch_weather_forecast(past_days, forecast_days, lat=51.5072, lon=-0.1276):
     query = {
         "latitude": lat,
         "longitude": lon,
-        "hourly": "temperature_2m,wind_speed_10m,shortwave_radiation",
+        "hourly": ",".join(weather_variables),
+        "models": weather_model,
         "timezone": "UTC",
         "past_days": past_days,
         "forecast_days": forecast_days,
@@ -89,7 +108,8 @@ if __name__ == "__main__":
     if not (raw / "generation.csv").exists():
         fetch_generation(start, end).to_csv(raw / "generation.csv", index=False)
     if not (raw / "demand.csv").exists(): fetch_demand(start, end).to_csv(raw / "demand.csv", index=False)
-    if not (raw / "weather.csv").exists(): fetch_weather(start, end).to_csv(raw / "weather.csv", index=False)
+    if not (raw / "weather.csv").exists():
+        fetch_weather_points(fetch_weather, start=start, end=end).to_csv(raw / "weather.csv", index=False)
     if not (raw / "prices.csv").exists(): fetch_prices(start, end).to_csv(raw / "prices.csv", index=False)
     print("saved to data/raw")
 

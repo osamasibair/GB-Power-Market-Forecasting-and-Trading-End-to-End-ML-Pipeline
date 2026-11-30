@@ -19,8 +19,9 @@ gap_steps = 32
 horizon = 48
 steps_ahead = gap_steps + horizon  # from the 08:00 cutoff to the end of the forecast day: what sequence models forecast
 seeds = (42, 1, 2)  # every model that trains is trained with each and its forecasts averaged
-covariates = ["temperature_2m", "shortwave_radiation", "hdd", "is_holiday", "is_christmas"]
-weather = ["temperature_2m", "shortwave_radiation", "hdd"]
+weather = ["temperature_2m", "shortwave_radiation", "hdd", "wind_speed_10m", "relative_humidity_2m", "cloud_cover",
+           "temperature_24h", "temperature_72h"]  # GB-wide (src/gb_weather.py), every model's weather inputs
+covariates = weather + ["is_holiday", "is_christmas"]
 cycles = {"period": 48, "dayofweek": 7, "dayofyear": 365.25}
 names = covariates + [f"{kind}_{name}" for name in cycles for kind in ("sin", "cos")]
 

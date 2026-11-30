@@ -1,4 +1,4 @@
-"""Gradient boosting vs deep learning page: LightGBM against PatchTST, Chronos Bolt and Chronos 2, and their blends, over the test year."""
+"""Gradient boosting vs deep learning page: LightGBM against ridge, PatchTST, TiDE and Chronos-2, and their blends, over the test year."""
 import altair as alt
 import numpy as np
 import pandas as pd
@@ -10,7 +10,6 @@ from ensemble import score, weights
 alt.data_transformers.disable_max_rows()
 names = {
     "baseline": "Same time last week",
-    "chronos": "Chronos (pretrained, zero shot)",
     "chronos2": "Chronos-2 (zero shot, demand only)",
     "chronos2_covariates": "Chronos-2 (zero shot, with weather)",
     "chronos2_finetuned": "Chronos-2 (fine tuned, with weather)",
@@ -169,7 +168,7 @@ def influence_chart(influence):
 
 
 st.title("Gradient Boosting vs Deep Learning")
-st.caption("Every model at its published defaults, with no tuning, so the comparison is about the models alone: LightGBM (gradient boosting), ridge regression (linear), PatchTST and TiDE (the authors' official code, trained from scratch on this data), Chronos-Bolt and Chronos-2 (Amazon's pretrained models, used without training) and Chronos-2 fine tuned on this data. Every model that learns from the data trains on the same days with three random seeds averaged, sees demand up to 08:00 the day before plus tomorrow's weather and calendar (except the demand only versions), gets the same conformal calibration, and is scored on the same test days (1 September 2025 to 31 August 2026, clock change days skipped).")
+st.caption("Every model at its published defaults, with no tuning, so the comparison is about the models alone: LightGBM (gradient boosting), ridge regression (linear), PatchTST and TiDE (the authors' official code, trained from scratch on this data), Chronos-2 (Amazon's pretrained model, used without training) and Chronos-2 fine tuned on this data. Every model that learns from the data trains on the same days with three random seeds averaged, sees demand up to 08:00 the day before plus tomorrow's weather and calendar (except the demand only versions), gets the same conformal calibration, and is scored on the same test days (1 September 2025 to 31 August 2026, clock change days skipped).")
 
 forecasts = load_optional("transformer_forecasts")
 if forecasts is None:

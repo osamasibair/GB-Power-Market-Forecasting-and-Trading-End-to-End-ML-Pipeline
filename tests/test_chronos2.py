@@ -33,13 +33,13 @@ def test_the_fine_tuning_settings_are_the_library_defaults():
 
 def test_accumulated_batches_hold_exactly_the_tasks_of_one_default_batch():
     tasks = -(-256 // variates)  # a default batch fills with whole tasks until it holds at least 256 series
-    assert variates == 12 and tasks == 22
-    for micro in (1, 2, 11, 22):
+    assert variates == 17 and tasks == 16
+    for micro in (1, 2, 4, 8, 16):
         batch_size, accumulate = accumulation(micro)
         per_batch = -(-batch_size // variates)
         assert per_batch == micro and per_batch * accumulate == tasks
     with pytest.raises(SystemExit):
-        accumulation(4)
+        accumulation(3)
 
 
 def test_the_grid_has_no_gaps_and_missing_demand_stays_missing():
@@ -137,7 +137,7 @@ def test_fine_tuning_runs_every_seed_and_gives_calibration_and_test_forecasts(tm
     days = grid.get_indexer(df.index[day_windows(df.index)])
     shift = {name: np.full((3, 80), 5.0) for name in ("temperature_2m", "shortwave_radiation", "hdd")}
     runs = chronos2.fine_tuned_runs(tiny_pipeline(), demand, cov, grid, days[-6:-3], days[-3:],
-                                    {"archive": (None, None), "day_ahead": (shift, shift)}, micro_tasks=11, steps=2)
+                                    {"archive": (None, None), "day_ahead": (shift, shift)}, micro_tasks=8, steps=2)
     assert set(runs) == {"archive", "day_ahead"}
     for calib, test in runs.values():
         assert calib.shape == test.shape == (len(seeds), 3, horizon, 3)
@@ -171,4 +171,4 @@ def test_fine_tuning_uses_the_library_defaults_and_accumulates_to_one_default_ba
     chronos2.fine_tune(Pipeline(), demand, cov, grid, 1500, 42, tmp_path, micro_tasks=2)
     assert seen["num_steps"] == 1000 and seen["learning_rate"] == 1e-6 and seen["finetune_mode"] == "full"
     assert "context_length" not in seen  # the model's own
-    assert seen["batch_size"] == 24 and seen["gradient_accumulation_steps"] == 11 and seen["seed"] == 42
+    assert seen["batch_size"] == 34 and seen["gradient_accumulation_steps"] == 8 and seen["seed"] == 42

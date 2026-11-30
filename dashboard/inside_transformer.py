@@ -22,7 +22,7 @@ def to_london(index):
 def load():
     try:
         inputs, attention = load_table("transformer_inputs"), load_table("transformer_attention")
-        forecasts = load_table("own_patchtst_forecasts")[["actual", "patchtst", "patchtst_low", "patchtst_high"]]
+        forecasts = load_table("own_patchtst_forecasts")
     except ValueError:
         return None
     inputs = inputs.set_axis(to_london(inputs.index))
@@ -30,10 +30,11 @@ def load():
     return inputs, attention.set_axis(to_london(attention.index)), forecasts.set_axis(to_london(forecasts.index))
 
 
-def test_year_results(forecasts):
-    """Its test-year MAPE, mean absolute error, the share of actual demand inside its 80% range and the range's width."""
-    actual, middle = forecasts["actual"], forecasts["patchtst"]
-    low, high = forecasts["patchtst_low"], forecasts["patchtst_high"]
+def test_year_results(forecasts, key="patchtst"):
+    """Its test-year MAPE, mean absolute error, the share of actual demand inside its 80% range and the range's width,
+    for its forecasts in the `key` columns."""
+    actual, middle = forecasts["actual"], forecasts[key]
+    low, high = forecasts[f"{key}_low"], forecasts[f"{key}_high"]
     return {"mape": float(((middle - actual).abs() / actual).mean() * 100), "mae": float((middle - actual).abs().mean()),
             "coverage": float(((actual >= low) & (actual <= high)).mean() * 100), "width": float((high - low).mean()),
             "days": len(forecasts) // 48}
@@ -141,20 +142,22 @@ st.info("This is this project's own implementation of PatchTST, with its own cro
 
 loaded = load()
 if loaded is None:
-    st.info("No walkthrough data yet. Run src/walkthrough.py --keep-forecasts.")
+    st.info("No walkthrough data yet. Run src/own_patchtst.py (or its --import), then src/walkthrough.py.")
     st.stop()
 inputs, attention, forecasts = loaded
 
 st.subheader("How it did on the test year")
-results = test_year_results(forecasts)
+headline = "patchtst_dayahead" if "patchtst_dayahead" in forecasts else "patchtst"
+results = test_year_results(forecasts, headline)
 mape_col, mae_col, coverage_col, width_col = st.columns(4)
 mape_col.metric("Test MAPE", f"{results['mape']:.2f}%")
 mae_col.metric("Mean absolute error", f"{results['mae']:,.0f} MW")
 coverage_col.metric("In 80% range", f"{results['coverage']:.1f}%", "target 80%", delta_color="off")
 width_col.metric("Average range width", f"{results['width']:,.0f} MW")
-st.caption(f"Over the {results['days']} test days (1 September 2025 to 31 August 2026), from the earlier setup: London "
-           "weather, its own default settings, its 80% range calibrated on the calibration year. These aren't the "
-           "defaults benchmark's numbers, which compare the published models.")
+st.caption(f"Over the {results['days']} test days (1 September 2025 to 31 August 2026)"
+           + (", with the weather as known at 08:00 the day before, as the comparison's headline scores are" if headline.endswith("_dayahead") else "")
+           + ". At its own default settings, trained on the same days, with the same three seeds and calibration as every "
+           "model, but not part of the comparison, which compares the published models.")
 
 days = list(inputs.index)
 default = next((i for i, d in enumerate(days) if d.date() == pd.Timestamp("2026-01-05").date()), 0)

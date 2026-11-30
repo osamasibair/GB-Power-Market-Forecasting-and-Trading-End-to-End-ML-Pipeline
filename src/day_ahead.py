@@ -9,15 +9,28 @@ hours of each run are left out), and a run is generally readable 4 to 6 hours af
 value is usable at the cutoff if the hour is at most N x 24 hours minus 6 hours after it. For the forecast day that
 means previous day 1 up to 02:00 and previous day 2 after; an hour with no usable value falls back to the next day, and
 any hour left without one keeps its archived value and is counted.
+
+The weather is GB-wide, like the training data's: the previous runs are fetched at every region's point and averaged
+with the same weights (src/gb_weather.py). Heating degree-days and the 24 and 72 hour average temperatures are worked
+out from it as src/features.py does, with the half hours before the cutoff (already past) keeping their archived
+temperatures.
     python src/day_ahead.py      # fetch the previous runs for the calibration and test years into day_ahead_weather
 Every model's run then makes a second set of forecasts with this weather (window_values), with no retraining."""
+import time
+
 import numpy as np
 import pandas as pd
 
 from forecast_windows import gap_steps, horizon, steps_ahead
+from gb_weather import (
+    gb_average,
+    variables,  # the weather the models read, besides what's worked out from temperature
+    weather_model,
+)
+from gb_weather import regions as weather_points
 
 url = "https://previous-runs-api.open-meteo.com/v1/forecast"
-variables = ["temperature_2m", "shortwave_radiation"]  # the weather the models read (hdd is worked out from temperature)
+recent = {"temperature_24h": 48, "temperature_72h": 144}  # src/features.py's recent temperatures: half hours averaged
 leads = (1, 2, 3)  # previous day 1, 2 and 3
 run_delay = pd.Timedelta(hours=6)  # how long after a run starts it's generally readable (Open-Meteo: 4 to 6 hours)
 
@@ -26,19 +39,35 @@ def columns():
     return [f"{name}_previous_day{lead}" for name in variables for lead in leads]
 
 
-def fetch(start, end, lat=51.5072, lon=-0.1276):
-    """Every previous-day value of the weather the models read, half hourly (interpolated from hourly, as the archived
-    weather is in src/preprocess.py), in UTC like the features table."""
+def fetch_point(start, end, lat, lon):
+    """Every previous-day value of the weather the models read at one point, hourly."""
     from ingest import session
 
     query = {"latitude": lat, "longitude": lon, "start_date": start, "end_date": end, "hourly": ",".join(columns()),
-             "timezone": "UTC"}
+             "models": weather_model, "timezone": "UTC"}
     response = session.get(url, params=query, timeout=120)
     response.raise_for_status()
-    frame = pd.DataFrame(response.json()["hourly"])
-    frame["time"] = pd.to_datetime(frame["time"])
-    frame = frame.set_index("time").sort_index()
+    return pd.DataFrame(response.json()["hourly"])
+
+
+def gb_wide(points):
+    """GB-wide previous-day values, half hourly (interpolated from hourly, as the archived weather is in
+    src/preprocess.py), in UTC like the features table. An hour missing at any region stays missing."""
+    points = points.assign(time=pd.to_datetime(points["time"]))
+    frame = gb_average(points, strict=False)
     return frame.resample("30min").interpolate(method="time", limit_area="inside").rename_axis("timestamp")
+
+
+def fetch(start, end):
+    """The GB-wide previous-day values of every weather the models read, from every region's point."""
+    frames = []
+    for point in weather_points.itertuples():
+        frame = fetch_point(start, end, point.latitude, point.longitude)
+        frame.insert(1, "region", point.region)
+        frames.append(frame)
+        print(f"previous runs: {point.region} ({point.city})")
+        time.sleep(0.5)
+    return gb_wide(pd.concat(frames, ignore_index=True))
 
 
 def usable_lead(times, cutoff):
@@ -52,7 +81,7 @@ def usable_lead(times, cutoff):
 
 def window_values(index, starts, weather, archive):
     """The weather as known at each window's 08:00 cutoff, for the 80 half hours from the cutoff to the end of the
-    forecast day: {name: (windows, 80)} for temperature_2m, shortwave_radiation and hdd, and how many half hours had no
+    forecast day: {name: (windows, 80)} for every weather input (forecast_windows.weather), and how many values had no
     usable previous-run value and kept the archived one. `weather` is the day_ahead_weather table, `archive` the
     features table the models were trained on."""
     starts = np.asarray(starts)
@@ -72,6 +101,14 @@ def window_values(index, starts, weather, archive):
         missing += int((~found).sum())
         out[name] = chosen.reshape(positions.shape)
     out["hdd"] = np.clip(15.5 - out["temperature_2m"], 0, None)  # as src/features.py works it out
+    longest = max(recent.values())
+    before = starts[:, None] - gap_steps + np.arange(1 - longest, 0)  # the half hours before each cutoff: already past
+    past = archive["temperature_2m"].to_numpy(np.float64)[before]
+    temperature = np.concatenate([past, out["temperature_2m"]], axis=1)
+    for name, length in recent.items():  # a rolling mean ending at each of the 80 half hours, as in src/features.py
+        totals = np.cumsum(np.pad(temperature, ((0, 0), (1, 0))), axis=1)
+        ends = np.arange(longest, longest + steps_ahead)
+        out[name] = (totals[:, ends] - totals[:, ends - length]) / length
     return out, missing
 
 

@@ -1,7 +1,7 @@
-"""Chronos-2, Amazon's pretrained time series model, which unlike Chronos-Bolt can also read covariates. Three versions
+"""Chronos-2, Amazon's pretrained time series model, which can also read covariates. Three versions
 are compared with the other models on the same days, each at the library's published defaults (chronos-forecasting
 2.3.2), as every model in this project is used:
-- zero shot, demand only (like the Chronos-Bolt comparison)
+- zero shot, demand only
 - zero shot, with tomorrow's weather and calendar as known future covariates
 - fine tuned on this data, with the same covariates: Chronos2Pipeline.fit's defaults, full fine-tuning for 1000 steps at
   a learning rate of 1e-6 with batches of 256 series, and the model's own context length
@@ -16,8 +16,8 @@ forecast_windows.first_training_day), and its seeds' forecasts are averaged and 
 
 A batch of 256 series doesn't fit in a T4's memory, so each update adds up the gradients of several smaller batches
 (gradient accumulation), which trains as one batch of 256 does (the same average loss over the same tasks): the batches are filled with whole tasks of one
-target and its covariates (12 series), so a batch of 256 holds 22 tasks, and the smaller batches together hold the same
-22 (accumulation).
+target and its covariates (17 series), so a batch of 256 holds 16 tasks, and the smaller batches together hold the same
+16 (accumulation).
 
 Results are added as columns to the transformer_forecasts and transformer_calibration tables, so run
 src/train_patchtst.py first (it rewrites those tables), then this. Fine-tuning a 120M parameter model needs a real GPU,
@@ -109,8 +109,8 @@ def training_series(demand, cov, grid, end):
 
 def accumulation(micro_tasks):
     """The batch size and number of accumulated batches that train exactly as the default batch of 256 series: the
-    default batch fills with whole tasks until it holds at least 256 series, so it holds 22 tasks of 12, and
-    `micro_tasks` tasks per smaller batch must divide those 22."""
+    default batch fills with whole tasks until it holds at least 256 series, so it holds 16 tasks of 17, and
+    `micro_tasks` tasks per smaller batch must divide those 16."""
     tasks = math.ceil(defaults["batch_size"] / variates)
     if tasks % micro_tasks:
         raise SystemExit(f"--micro-tasks must divide the {tasks} tasks of a default batch: "
@@ -228,8 +228,8 @@ def read_runs(path, calib_times, test_times):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--micro-tasks", type=int, default=2,
-                        help="tasks in each smaller batch whose gradients are added up into one default batch of 22 tasks "
-                             "(1, 2, 11 or 22; default 2, which fits a T4). Only the memory used changes")
+                        help="tasks in each smaller batch whose gradients are added up into one default batch of 16 tasks "
+                             "(1, 2, 4, 8 or 16; default 2). Only the memory used changes")
     parser.add_argument("--steps", type=int, default=None, help="fine-tuning steps for a quick check (default: the 1000 published)")
     parser.add_argument("--device", default=None, help="cpu, mps (Apple GPU) or cuda (default: cuda or mps if there is one, otherwise cpu)")
     parser.add_argument("--skip-finetune", action="store_true", help="only run the two zero shot versions")
@@ -308,7 +308,7 @@ if __name__ == "__main__":
     print("added Chronos-2 to transformer_forecasts and transformer_calibration")
 
     results = scored(test_table, [column(key, name) for name in ("archive", "day_ahead")
-                                  for key in ("baseline", "chronos", *versions, "patchtst", "lightgbm")])
+                                  for key in ("baseline", *versions, "patchtst", "lightgbm")])
     print_scores(results)
     log_run(experiment="demand-chronos2", params={"model": model_name, "seeds": ",".join(map(str, seeds)), **defaults},
             metrics={f"{name}_{k}": v for name, m in results.items() for k, v in m.items() if name.startswith("chronos2")},
