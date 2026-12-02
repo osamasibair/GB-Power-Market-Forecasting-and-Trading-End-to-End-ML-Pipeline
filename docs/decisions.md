@@ -87,6 +87,38 @@ training days, with three seeds, both weathers and the same calibration.
   so a setting has to hold across seasons. Early stopping uses the last quarter of each period's training days. The
   calibration year only calibrates the ranges and the test year is never used to choose anything.
 
+## Ablations (after the comparison, fixed in advance)
+
+Once the comparison is scored, the best single model (lowest test-year MAPE with the weather as known at 08:00, among
+the comparison's models; not a blend) is run again with one part taken away at a time, to show what each part
+contributes. LightGBM gets the same ablations too, at almost no cost (minutes on the Mac), so each finding is checked
+on a second, very different kind of model: one that holds for both is much stronger, and one that differs is a finding
+in itself. If LightGBM is the best model, the second is the next best only if it is PatchTST (on Kaggle), and then
+only the first four ablations. The list is fixed here, before any result is seen, so none is added or dropped for how
+it turns out. Ablations explain the model; nothing in the comparison or the headline results changes because of them.
+
+| Ablation | What it shows |
+|---|---|
+| No weather at all (calendar inputs only) | How much the weather matters overall |
+| London's weather only, instead of GB-wide (London is one of the 11 regions, so no new data) | What GB-wide weather adds |
+| Without the temperature group (temperature, heating degree-days, 24 and 72 hour averages) | The value of temperature |
+| Less training data: only the year before each forecast year, instead of everything since January 2023 | Whether more history helps |
+| Without sunshine and cloud cover | The value of the solar-related weather |
+| Without wind and humidity | The value of the extra weather inputs |
+| Without the 24 and 72 hour average temperatures | The value of recent temperature |
+| Without the holiday and Christmas flags | The value of the calendar flags |
+
+Plus, at no cost (no retraining), its raw 80% range against the calibrated one, to show what the conformal calibration
+does for coverage. And the model's own parts, by which model is best: RevIN off for PatchTST; zero shot against
+fine-tuned for Chronos-2 (already in the comparison); for LightGBM, without its demand lag features; for TiDE, without
+its own date features.
+
+Each ablation is treated exactly as the full model it ablates: the same training days (but for the less training data
+one), three seeds averaged, the same calibration, scored with both weathers; only the part taken away changes. If the
+best model is LightGBM or PatchTST, all of them run (minutes on the Mac, or about 1.5 hours each on a Kaggle T4). If
+it's Chronos-2 or TiDE, where each ablation costs 6 to 16 GPU-hours, only the first four in the table run (no weather,
+London only, no temperature group, less training data), in that order.
+
 ## Not in this comparison
 
 Tuning, a second validation year, chosen lookbacks and more than one test year. Chronos-Bolt is left out: Chronos-2
