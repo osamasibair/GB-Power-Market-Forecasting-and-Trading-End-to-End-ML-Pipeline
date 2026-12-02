@@ -187,13 +187,20 @@ if __name__ == "__main__":
     tuned = save_forecasts(runs, df, calib_days, test_days, name=table, key="own_patchtst_tuned")
     study = optuna.load_study(study_name=study_name, storage=storage)
     done = report_study(study)
+    # the tuned own PatchTST next to its own defaults and the official PatchTST at its published defaults (the
+    # comparison's); it's never compared with the tuned LightGBM, which starts from a different kind of model
     both = tuned
     try:
         default = load_table("own_patchtst_forecasts").drop(columns="actual")
-        both = tuned.join(default.rename(columns=lambda c: c.replace("patchtst", "own_patchtst", 1)), how="left")
+        both = both.join(default.rename(columns=lambda c: c.replace("patchtst", "own_patchtst", 1)), how="left")
     except ValueError:
         print("own_patchtst_forecasts not found: run src/own_patchtst.py --import first to compare with the defaults")
-    print_scores(scored(both, [column(m, w) for w in runs for m in ("own_patchtst", "own_patchtst_tuned")]))
+    try:
+        official = load_table("transformer_forecasts")
+        both = both.join(official[[c for c in official.columns if c.startswith("patchtst")]], how="left")
+    except ValueError:
+        print("transformer_forecasts not found: run src/train_patchtst.py --import first to compare with the official one")
+    print_scores(scored(both, [column(m, w) for w in runs for m in ("patchtst", "own_patchtst", "own_patchtst_tuned")]))
 
     if len(done) >= 5:
         import matplotlib.pyplot as plt
