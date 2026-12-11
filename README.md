@@ -188,7 +188,7 @@ The demand model was replayed over the test year day by day, as if each day had 
 
 Each morning the daily job also asks Claude (Haiku, Anthropic API) to turn the day's figures, meaning tomorrow's peak and low, interval width, recent accuracy against the baseline, coverage and any alerts, into a short english briefing shown at the top of the dashboard. Before it is saved, every number in the briefing is checked against the figures Claude was given. If any number doesn't match (allowing for rounding), the briefing is rejected and the reason is logged, so a hallucinated figure can't reach the dashboard. If the API is unavailable, the forecast job carries on without a briefing.
 
-Since October 2026, a scheduled job forecasts the next days demand every morning from the latest Elexon demand and an Open Meteo **weather forecast**, the inputs a real forecaster would have. Each forecast is scored once that days actual demand is published, with the same daily accuracy, baseline and coverage checks as the replay above, and shown on the live dashboard. The model is trained and tested on archived weather forecasts rather than measured weather, so the test results already include the effect of weather forecast errors, and the live scores check that this holds in practice.
+Since October 2026, a scheduled job forecasts the next days demand every morning, after the 08:00 cutoff, from the latest Elexon demand and an Open Meteo **weather forecast**, the inputs a real forecaster would have. Each forecast is scored once that days actual demand is published, with the same daily accuracy, baseline and coverage checks as the replay above, and shown on the live dashboard. The model is trained and tested on archived weather forecasts rather than measured weather, so the test results already include the effect of weather forecast errors, and the live scores check that this holds in practice.
 
 ### What the data shows about prices
 
@@ -360,7 +360,7 @@ flowchart LR
 | Spikes | `src/spikes.py` | Labels price spikes, selects features and a probability cut-off on a validation year, and compares the classifier with persistence |
 | Backtest | `src/battery_backtest.py` | Plans each day's battery schedule from a price forecast with linear programming and scores it on real prices over the test year |
 | Monitor | `src/monitor.py` | Replays the test year day by day: daily error against the baseline, interval coverage and monthly input drift, saved to PostgreSQL |
-| Live | `src/live.py` | Fetches the last 21 days of demand and a weather forecast, forecasts tomorrow, and scores earlier live forecasts once their actual demand is known |
+| Live | `src/live.py` | Fetches the last 21 days of demand and a weather forecast, forecasts tomorrow, and scores earlier live forecasts once their actual demand is known. Stops without changing anything if tomorrow is already forecast, or if it starts before 08:00 UK time |
 | Briefing | `src/briefing.py` | Sends the day's figures to Claude for a short english briefing, and rejects it if it contains any number not in those figures |
 | Dashboard | `dashboard/app.py` | Streamlit dashboard in two sections. Demand forecasting: a live page using LightGBM (forecasts, accuracy, coverage, drift and freshness, with alerts) and a test year page comparing gradient boosting with deep learning (sliders to try any blend of LightGBM, PatchTST and fine tuned Chronos 2, and each model's error by month), and an Inside the Transformer page that steps through one forecast day, from the input week to the attention and the forecast. Prices and trading, using LightGBM: the price forecast, spike classifier and battery backtest on the test year |
 | Evaluate | `src/evaluate.py` | MAE, RMSE, MAPE and quantile loss |
@@ -371,7 +371,7 @@ flowchart LR
 | CI | `.github/workflows/tests.yml` | Lints, starts PostgreSQL, runs the tests with coverage, and starts the API and dashboard with Docker Compose on every push |
 | Scheduled retraining | `.github/workflows/retrain.yml` | Every Monday, downloads the latest data, rebuilds the features and runs the retraining, publishing if the quality gate is passed |
 | Deploy | `.github/workflows/deploy.yml` | After CI passes on `main`, or after a retrain, builds and pushes the image and deploys the API and dashboard to cloud run |
-| Daily forecast | `.github/workflows/daily.yml` | Every day at 10:00 UTC, runs `src/live.py` against the hosted database |
+| Daily forecast | `.github/workflows/daily.yml` | Every day at 08:47 and 13:17 UTC, runs `src/live.py` against the hosted database (the second run does nothing if the first worked) |
 
 ### Data
 
@@ -434,6 +434,8 @@ The price model uses the demand, weather and calendar features (without `dayofye
 **PostgreSQL for processed data.** Raw downloads stay as CSV files so everything can be rebuilt without calling the APIs again, but every processed table lives in one place, the database, so training, backtesting and the API always read the same data. The connection comes from a `DATABASE_URL` environment variable, so the same code runs on a laptop, inside Docker Compose and in CI.
 
 **Scheduled retraining with a quality gate.** Demand patterns drift as solar capacity grows and behaviour changes, so the models are retrained weekly on the latest data. Before anything is saved, a model trained without the most recent 8 weeks must beat the same time last week baseline on them, otherwise the run fails and the previous models are kept. Requests to Elexon and Open Meteo are retried up to five times, waiting longer each time, when the service is briefly down or rate limiting (a 503 from Open Meteo once failed a scheduled run), so a short outage doesn't stop the retrain. The interval calibration is recomputed on the same recent weeks. The READMEs results use data up to 1 September 2026 so they stay reproducible, only the retraining workflow fetches newer data.
+
+**A second daily run, because scheduled jobs start late.** GitHub starts scheduled runs late when it is busy, and in December 2026 the daily job started 12 to 17 hours late, so two runs began after midnight. A run after midnight can't forecast the next day completely, because the half hours before 08:00 need this morning's demand, which isn't published yet, so it failed and that day had no live forecast. The job now runs twice a day, at 08:47 and 13:17 UTC, off the hour when GitHub is busiest. The second run stops straight away if the first has already forecast tomorrow, so each day still has one forecast, made as early as possible, and a run that starts before 08:00 UK time stops cleanly instead of failing. If delays grow further, the fix is to trigger the job from Google Cloud Scheduler instead.
 
 **Experiment tracking with MLflow.** Every training run records its settings, metrics and model files in MLflow, so results can be compared across runs and any past model can be recovered exactly. The demand, price and spike models are registered as numbered versions. The MLflow server runs in Docker Compose, storing its records in a separate PostgreSQL database and its model files in a Docker volume.
 

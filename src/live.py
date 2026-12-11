@@ -1,4 +1,10 @@
-"""Forecast tomorrows demand from the latest data, and score earlier forecasts once the actual demand is known."""
+"""Forecast tomorrows demand from the latest data, and score earlier forecasts once the actual demand is known.
+
+The daily job is scheduled twice a day, because GitHub can start scheduled runs many hours late. A run stops without
+changing anything when tomorrow is already forecast (the earlier run worked), or when it starts before 08:00 UK time
+(a run delayed past midnight, when this morning's demand up to the cutoff isn't published yet, so tomorrow can't be
+forecast completely).
+"""
 import pandas as pd
 from anthropic import APIError
 
@@ -10,6 +16,21 @@ from monitor import daily_report, live_adjustment
 from predict import load_model, load_quantile_models, predict_day
 
 history_days = 21
+cutoff_hour = 8
+complete_day = 46
+
+
+def before_cutoff(now):
+    """Whether a run at this UK time comes before the 08:00 cutoff whose demand tomorrow's forecast needs."""
+    return now.hour < cutoff_hour
+
+
+def already_forecast(earlier, day):
+    """Whether the live forecasts already hold a complete forecast for this UK day."""
+    if earlier is None or earlier.empty:
+        return False
+    local_day = earlier.index.tz_localize("UTC").tz_convert("Europe/London").date
+    return int((local_day == day).sum()) >= complete_day
 
 
 def latest_demand(start, end):
@@ -27,8 +48,20 @@ def latest_weather():
 
 
 if __name__ == "__main__":
-    today = pd.Timestamp.now(tz="Europe/London").normalize()
+    now = pd.Timestamp.now(tz="Europe/London")
+    today = now.normalize()
     tomorrow = (today + pd.Timedelta(days=1)).date()
+    if before_cutoff(now):
+        print(f"started at {now:%H:%M} UK time, before the {cutoff_hour:02d}:00 cutoff: this morning's demand isn't "
+              f"published yet, so {tomorrow} can't be forecast. Nothing changed; the next scheduled run will forecast it.")
+        raise SystemExit(0)
+    try:
+        done = already_forecast(load_table("live_forecasts"), tomorrow)
+    except ValueError:
+        done = False
+    if done:
+        print(f"{tomorrow} is already forecast by an earlier run today. Nothing changed.")
+        raise SystemExit(0)
     demand = latest_demand(f"{today - pd.Timedelta(days=history_days):%Y-%m-%d}", f"{today:%Y-%m-%d}")
     df = build_features(latest_weather().join(demand))
 
@@ -42,7 +75,7 @@ if __name__ == "__main__":
     quantile = load_quantile_models()  
     quantile = {**quantile, "adjustment": quantile["adjustment"] + extra}  
     forecast = predict_day(load_model(), df, tomorrow, quantile)  
-    if len(forecast) < 46:
+    if len(forecast) < complete_day:
         raise SystemExit(f"only {len(forecast)} half-hours of {tomorrow} could be forecast, so some recent data is missing")
     forecast["baseline"] = df.loc[forecast.index, "demand_lag_336"]
     forecast["extra"] = extra  
