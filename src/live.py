@@ -1,9 +1,9 @@
 """Forecast tomorrows demand from the latest data, and score earlier forecasts once the actual demand is known.
 
-The daily job is scheduled twice a day, because GitHub can start scheduled runs many hours late. A run stops without
-changing anything when tomorrow is already forecast (the earlier run worked), or when it starts before 08:00 UK time
-(a run delayed past midnight, when this morning's demand up to the cutoff isn't published yet, so tomorrow can't be
-forecast completely).
+The daily job is started at 08:47 and 09:47 UK time by Google Cloud Scheduler, with GitHub's own schedule as a backup
+(GitHub can start scheduled runs many hours late). A run stops without changing anything when tomorrow is already
+forecast (an earlier run worked), or when it starts before 08:00 UK time (a run delayed past midnight, when this
+morning's demand up to the cutoff isn't published yet, so tomorrow can't be forecast completely).
 """
 import pandas as pd
 from anthropic import APIError
