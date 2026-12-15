@@ -3,6 +3,10 @@
 Each model trains three seeds. A seed gives the same model wherever and with whatever else it runs, so each seed gets
 its own pod and the three run at the same time; the import on the Mac combines them and refuses a missing seed.
 
+Every full run stops its own pod when it ends, whether it finished or failed, so the GPU is never billed after the run
+(`runpodctl` and a key limited to that pod come installed on every pod). A stopped pod keeps `/workspace`, where the
+results are saved; only its disk is billed, a few cents a day, until it's terminated (section 3).
+
 | Model | Pods | Time per pod | GPU-hours |
 |---|---|---|---|
 | Chronos-2 (fine-tuned, plus the zero shot versions on seed 42's pod) | 3 | about 2 hours (from the timing run) | about 6 |
@@ -29,9 +33,10 @@ If the timing run runs out of memory, use `--micro-tasks 1` (the same training, 
 with this pod's seed (42, 1 or 2):
 
 ```bash
-nohup python src/chronos2.py --from-file /workspace/input/gpu_input.csv.gz --seeds 42 --micro-tasks 2 --device cuda \
-    --to-file /workspace/chronos2_runs_42.csv.gz > /workspace/chronos2_42.log 2>&1 &
-tail -n 3 /workspace/chronos2_42.log     # progress; it ends with "saved ..."
+nohup sh -c "python src/chronos2.py --from-file /workspace/input/gpu_input.csv.gz --seeds 42 --micro-tasks 2 --device cuda \
+    --to-file /workspace/chronos2_runs_42.csv.gz > /workspace/chronos2_42.log 2>&1; runpodctl stop pod \$RUNPOD_POD_ID" \
+    > /workspace/stop_42.log 2>&1 &
+tail -n 3 /workspace/chronos2_42.log     # progress; it ends with "saved ...", then the pod stops itself
 ```
 
 ## 2b. A TiDE pod
@@ -55,15 +60,19 @@ cd repo
 The check should print `2.10.1` and one GPU. Then the full run, with this pod's seed:
 
 ```bash
-nohup /workspace/tide-env/bin/python src/tide.py --from-file /workspace/input/gpu_input.csv.gz --seeds 42 \
-    --to-file /workspace/tide_runs_42.csv.gz > /workspace/tide_42.log 2>&1 &
-tail -n 3 /workspace/tide_42.log
+nohup sh -c "/workspace/tide-env/bin/python src/tide.py --from-file /workspace/input/gpu_input.csv.gz --seeds 42 \
+    --to-file /workspace/tide_runs_42.csv.gz > /workspace/tide_42.log 2>&1; runpodctl stop pod \$RUNPOD_POD_ID" \
+    > /workspace/stop_42.log 2>&1 &
+tail -n 3 /workspace/tide_42.log     # it ends with "saved ...", then the pod stops itself
 ```
 
 ## 3. Bring the results back
 
-When a log ends with "saved", download its file from Jupyter Lab (right click → Download) into the Mac's `data/`
-folder, then **terminate the pod** (stopping alone still bills for its disk). With all six files there:
+Each pod stops itself when its run ends. For each one: on the Pods page, **Start** it (if its GPU has been taken
+meanwhile, choose to start it with zero GPUs, which is enough to reach the files), open Jupyter Lab, check its log ends
+with "saved", download its file (right click → Download) into the Mac's `data/` folder, then **terminate the pod**
+(a stopped pod still bills for its disk). If a log ends with an error instead, send it before terminating. With all
+six files there:
 
 ```bash
 python src/chronos2.py --import data/chronos2_runs_42.csv.gz data/chronos2_runs_1.csv.gz data/chronos2_runs_2.csv.gz
