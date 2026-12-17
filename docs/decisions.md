@@ -15,7 +15,7 @@ so the comparison is about the models alone. Approved 30 Nov 2026.
   (src/gb_weather.py): temperature, heating degree-days, sunshine, wind speed, humidity, cloud cover and the 24 and 72
   hour average temperatures, all from Open-Meteo's default model (best match) in training, rescoring and live. TiDE's
   US holiday features are off (its library default; its ETTm1 script turns them on). TiDE's built-in date features
-  stay: they are part of the model and carry the same calendar information.
+  stay: they are part of the model and carry the same calendar information. Zero shot Chronos-2 is in the comparison once, with these same inputs.
 - **The same middle forecast.** Every model's middle forecast is its median (50% quantile), trained with the pinball
   loss, LightGBM included (its 50% quantile model, in the comparison and in production).
 - **The same training days.** Every model that learns from the data trains on targets from 24 January 2023 (the first
@@ -51,10 +51,6 @@ so the comparison is about the models alone. Approved 30 Nov 2026.
   adaptation: three values per step with the pinball loss. Once the learning rate has decayed to exactly zero no later
   epoch can change the model, so training stops there with the same result. The official code pins TensorFlow 2.10.1,
   run in a Python 3.10 environment; if that can't run, the oldest newer TensorFlow the code runs on unchanged.
-- **Chronos-2**: a batch of 256 series doesn't fit a T4, so gradients are accumulated: the default batch holds 22 tasks
-  of 12 series (it fills with whole tasks until it has at least 256), and the smaller batches hold the same 22 between
-  them. On a 4090 the library trains in bf16 automatically, on a T4 in fp32, so all six fine-tunes run on the same kind
-  of GPU.
 
 ## Significance and benchmarks
 
@@ -91,9 +87,9 @@ training days, with three seeds, both weathers and the same calibration.
 
 Once the comparison is scored, the best single model (lowest test-year MAPE with the weather as known at 08:00, among
 the comparison's models; not a blend) is run again with one part taken away at a time, to show what each part
-contributes. LightGBM gets the same ablations too, at almost no cost (minutes on the Mac), so each finding is checked
+contributes. LightGBM gets the same ablations too, so each finding is checked
 on a second, very different kind of model: one that holds for both is much stronger, and one that differs is a finding
-in itself. If LightGBM is the best model, the second is the next best only if it is PatchTST (on Kaggle), and then
+in itself. If LightGBM is the best model, the second is the next best only if it is PatchTST, and then
 only the first four ablations. The list is fixed here, before any result is seen, so none is added or dropped for how
 it turns out. Ablations explain the model; nothing in the comparison or the headline results changes because of them.
 
@@ -115,11 +111,10 @@ its own date features.
 
 Each ablation is treated exactly as the full model it ablates: the same training days (but for the less training data
 one), three seeds averaged, the same calibration, scored with both weathers; only the part taken away changes. If the
-best model is LightGBM or PatchTST, all of them run (minutes on the Mac, or about 1.5 hours each on a Kaggle T4). If
-it's Chronos-2 or TiDE, where each ablation costs 6 to 16 GPU-hours, only the first four in the table run (no weather,
+best model is LightGBM or PatchTST, all of them run. If
+it's Chronos-2 or TiDE, only the first four in the table run (no weather,
 London only, no temperature group, less training data), in that order.
 
 ## Not in this comparison
 
-Tuning, a second validation year, chosen lookbacks and more than one test year. Chronos-Bolt is left out: Chronos-2
-is its successor and its demand-only version already shows a foundation model without weather.
+Tuning, a second validation year, chosen lookbacks and more than one test year.
