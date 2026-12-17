@@ -1,7 +1,6 @@
-"""Chronos-2, Amazon's pretrained time series model, which can also read covariates. Three versions
+"""Chronos-2, Amazon's pretrained time series model, which can also read covariates. Two versions
 are compared with the other models on the same days, each at the library's published defaults (chronos-forecasting
-2.3.2), as every model in this project is used:
-- zero shot, demand only
+2.3.2), as every model in this project is used, and each with the inputs every model gets:
 - zero shot, with tomorrow's weather and calendar as known future covariates
 - fine tuned on this data, with the same covariates: Chronos2Pipeline.fit's defaults, full fine-tuning for 1000 steps at
   a learning rate of 1e-6 with batches of 256 series, and the model's own context length
@@ -25,7 +24,7 @@ so it runs on another machine (such as a Kaggle notebook) from the file src/gpu_
     python src/chronos2.py --from-file gpu_input.csv.gz --to-file chronos2_runs.csv.gz      # on the GPU: every version
     python src/chronos2.py --from-file gpu_input.csv.gz --to-file chronos2_runs.csv.gz --steps 5   # a quick check first
     python src/chronos2.py --import chronos2_runs.csv.gz                                     # here
-or one machine per seed, at the same time (a seed gives the same model wherever it runs; the zero shot versions run
+or one machine per seed, at the same time (a seed gives the same model wherever it runs; the zero shot version runs
 on seed 42's machine):
     python src/chronos2.py --from-file gpu_input.csv.gz --seeds 42 --to-file chronos2_runs_42.csv.gz   # and 1, 2
     python src/chronos2.py --import chronos2_runs_42.csv.gz chronos2_runs_1.csv.gz chronos2_runs_2.csv.gz
@@ -57,7 +56,6 @@ quantile_levels = [0.1, 0.5, 0.9]
 defaults = {"learning_rate": 1e-6, "num_steps": 1000, "batch_size": 256, "finetune_mode": "full"}  # Chronos2Pipeline.fit
 variates = 1 + len(names)  # each training task: the demand and its covariates
 versions = {
-    "chronos2": ("Chronos-2, zero shot, demand only", False, False),
     "chronos2_covariates": ("Chronos-2, zero shot, with weather and calendar", True, False),
     "chronos2_finetuned": ("Chronos-2, fine-tuned, with weather and calendar", True, True),
 }
@@ -181,9 +179,9 @@ def fine_tuned_runs(pretrained, demand, cov, grid, calib_positions, test_positio
 def all_runs(pretrained, demand, cov, grid, calib_positions, test_positions, values, micro_tasks=2, steps=None,
              finetune=True, run_seeds=seeds, zero_shot=True):
     """Every version's calibration and test forecasts with each weather in `values`: {(version, weather): ((runs,
-    days, 48, 3), (runs, days, 48, 3))}, one run for the zero shot versions (they have no randomness) and one per seed
-    in `run_seeds` for the fine-tuned one. The demand-only version reads no weather, so it's the same with either. With
-    one machine per seed, only one of them runs the zero shot versions (`zero_shot`)."""
+    days, 48, 3), (runs, days, 48, 3))}, one run for the zero shot version (it has no randomness) and one per seed
+    in `run_seeds` for the fine-tuned one. With one machine per seed, only one of them runs the zero shot version
+    (`zero_shot`)."""
     out = {}
     for key, (label, use_covariates, tuned) in versions.items():
         started = time.perf_counter()
@@ -236,6 +234,10 @@ def read_runs(paths, calib_times, test_times):
     from gpu_files import check_seeds, read_all, read_files
 
     frame = read_files([paths] if isinstance(paths, (str, Path)) else paths)
+    other = sorted(set(frame["version"]) - set(versions))
+    if other:  # such as the demand-only zero shot version, which earlier runs also made and the comparison doesn't use
+        print(f"not read: {', '.join(other)} (not one of the versions compared)")
+        frame = frame[frame["version"].isin(list(versions))]
     tuned = [key for key, (_, _, is_tuned) in versions.items() if is_tuned]
     if frame["version"].isin(tuned).any():
         check_seeds(frame[frame["version"].isin(tuned)], seeds)
@@ -250,14 +252,14 @@ if __name__ == "__main__":
                              "(1, 2, 4, 8 or 16; default 2). Only the memory used changes")
     parser.add_argument("--steps", type=int, default=None, help="fine-tuning steps for a quick check (default: the 1000 published)")
     parser.add_argument("--device", default=None, help="cpu, mps (Apple GPU) or cuda (default: cuda or mps if there is one, otherwise cpu)")
-    parser.add_argument("--skip-finetune", action="store_true", help="only run the two zero shot versions")
+    parser.add_argument("--skip-finetune", action="store_true", help="only run the zero shot version")
     parser.add_argument("--from-file", metavar="FILE", help="on the GPU machine: run from src/gpu_files.py's export, no database needed")
     parser.add_argument("--to-file", metavar="FILE", default="chronos2_runs.csv.gz", help="where --from-file saves the forecasts")
     parser.add_argument("--import", dest="import_files", nargs="+", metavar="FILE",
                         help="add forecasts made on other machines (every seed's file together)")
     parser.add_argument("--seeds", nargs="+", type=int,
                         help=f"with --from-file: fine-tune only these seeds (default all: {list(seeds)}); the zero shot "
-                             f"versions run with seed {seeds[0]}")
+                             f"version runs with seed {seeds[0]}")
     parser.add_argument("--time-steps", type=int, metavar="N",
                         help="with --from-file: time N fine-tuning steps at the defaults, print the estimate, then stop")
     args = parser.parse_args()

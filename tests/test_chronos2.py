@@ -81,7 +81,7 @@ def test_runs_made_elsewhere_are_read_back_by_version_and_seed_and_checked(tmp_p
     days = grid.get_indexer(df.index[day_windows(df.index)])
     calib, test = days[:3], days[3:5]
     rng = np.random.default_rng(0)
-    runs = {("chronos2", "archive"): (rng.normal(size=(1, 3, horizon, 3)), rng.normal(size=(1, 2, horizon, 3))),
+    runs = {("chronos2_covariates", "archive"): (rng.normal(size=(1, 3, horizon, 3)), rng.normal(size=(1, 2, horizon, 3))),
             ("chronos2_finetuned", "archive"): (rng.normal(size=(len(seeds), 3, horizon, 3)),
                                                 rng.normal(size=(len(seeds), 2, horizon, 3))),
             ("chronos2_finetuned", "day_ahead"): (rng.normal(size=(len(seeds), 3, horizon, 3)),
@@ -250,3 +250,21 @@ def test_the_fine_tuned_model_forecasts_with_its_dropout_off(tmp_path):
     assert not tuned.model.training
     first, again = (chronos2.forecast(tuned, demand, cov, positions, True) for _ in range(2))
     assert np.array_equal(first, again)
+
+
+def test_versions_no_longer_compared_are_left_out_when_reading_runs(tmp_path):
+    df = make_features(days=20)
+    _, _, grid = regular_grid(df)
+    days = grid.get_indexer(df.index[day_windows(df.index)])
+    calib, test = days[:3], days[3:5]
+    rng = np.random.default_rng(1)
+    runs = {("chronos2_covariates", "archive"): (rng.normal(size=(1, 3, horizon, 3)), rng.normal(size=(1, 2, horizon, 3)))}
+    table = runs_table(runs, grid, calib, test)
+    old = table.copy()
+    old["version"] = "chronos2"  # the demand-only zero shot version, which runs before 17 Dec 2026 also made
+    pd.concat([table, old]).to_csv(tmp_path / "runs.csv.gz")
+
+    def times(positions):
+        return grid[(positions[:, None] + np.arange(horizon)).ravel()]
+
+    assert set(read_runs(tmp_path / "runs.csv.gz", times(calib), times(test))) == {("chronos2_covariates", "archive")}

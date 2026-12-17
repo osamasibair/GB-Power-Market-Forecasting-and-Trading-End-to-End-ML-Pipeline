@@ -210,3 +210,53 @@ def test_one_machine_per_seed_gives_the_same_forecasts_as_one_machine_for_all(tm
     for (a_calib, a_test), (b_calib, b_test) in zip(read_all(together, *times).values(), read_all(split, *times).values()):
         assert np.array_equal(a_calib.mean(axis=0), b_calib.mean(axis=0))
         assert np.array_equal(a_test.mean(axis=0), b_test.mean(axis=0))
+
+
+def test_known_epochs_skip_early_stopping_and_give_the_same_model(monkeypatch):
+    for name, value in {"train_epochs": 2, **small}.items():
+        monkeypatch.setitem(tide.defaults, name, value)
+    df = make_features(start="2023-01-08", days=50)
+    test_days = day_windows(df.index, "2023-02-20")
+    full = tide.fit_published(df, "2023-02-20", seed=1)
+    calls = []
+    real_fit = tide.TiDEForecaster.fit
+
+    def fit(self, df, starts, valid=None, stop_after=None, verbose=False):
+        calls.append((valid is None, stop_after))
+        return real_fit(self, df, starts, valid=valid, stop_after=stop_after, verbose=verbose)
+
+    monkeypatch.setattr(tide.TiDEForecaster, "fit", fit)
+    skipped = tide.fit_published(df, "2023-02-20", epochs=full.best_epochs, seed=1)
+    assert calls == [(True, full.best_epochs)]  # one training, on every day, for the known epochs: no early stopping
+    assert skipped.best_epochs == full.best_epochs
+    assert np.array_equal(skipped.predict(df, test_days), full.predict(df, test_days))
+
+
+def test_a_stopped_run_carries_on_from_its_saved_stages(tmp_path, monkeypatch):
+    for name, value in {"train_epochs": 1, **small}.items():
+        monkeypatch.setitem(tide.defaults, name, value)
+    df = make_features(start="2023-01-08", days=50)
+    calib_days = day_windows(df.index, "2023-02-14", "2023-02-20")
+    test_days = day_windows(df.index, "2023-02-20")
+    prefix = tmp_path / "tide_runs_1.csv.gz.stages"
+
+    def run():
+        return tide.tide_runs(df, calib_days, test_days, "2023-02-14", "2023-02-20", verbose=False, run_seeds=[1],
+                              checkpoint=prefix)
+
+    first = run()
+    stage1, stage2 = (tmp_path / f"tide_runs_1.csv.gz.stages.seed1.stage{n}.npz" for n in (1, 2))
+    assert stage1.exists() and stage2.exists()
+    stage2.unlink()  # stopped during the second stage: only the first was saved
+    trained = []
+    real = tide.fit_published
+
+    def fit_published(df, last, **kwargs):
+        trained.append(last)
+        return real(df, last, **kwargs)
+
+    monkeypatch.setattr(tide, "fit_published", fit_published)
+    again = run()
+    assert trained == ["2023-02-20"]  # only the unfinished stage is trained again
+    for name in first:
+        assert np.array_equal(first[name][0], again[name][0]) and np.array_equal(first[name][1], again[name][1])

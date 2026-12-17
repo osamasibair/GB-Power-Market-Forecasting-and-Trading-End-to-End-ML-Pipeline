@@ -28,7 +28,11 @@ Needs TensorFlow: the official code pins 2.10.1, run in its own environment (not
     python src/tide.py --import tide_runs.csv.gz                                    # here
 Or one machine per seed, at the same time (a seed gives the same model wherever it runs):
     python src/tide.py --from-file gpu_input.csv.gz --seeds 42 --to-file tide_runs_42.csv.gz   # and 1, 2 elsewhere
-    python src/tide.py --import tide_runs_42.csv.gz tide_runs_1.csv.gz tide_runs_2.csv.gz"""
+    python src/tide.py --import tide_runs_42.csv.gz tide_runs_1.csv.gz tide_runs_2.csv.gz
+Each stage's forecasts are saved next to the file as it finishes (tide_runs_42.csv.gz.stages.seed42.stage1.npz), and a
+run started again carries on from them. A seed whose early stopping has already run (its log says "early stopping chose
+N epochs" for each stage) can skip it, which halves the time:
+    python src/tide.py --from-file gpu_input.csv.gz --seeds 42 --epochs 16 15 --to-file tide_runs_42.csv.gz"""
 import argparse
 import os
 import sys
@@ -275,10 +279,18 @@ class TiDEForecaster:
         return sort_quantiles(np.stack(out) * self.std + self.mean)
 
 
-def fit_published(df, last, verbose=False, **settings):
+def fit_published(df, last, verbose=False, epochs=None, **settings):
     """TiDE trained as published, on the training days before `last`: early stopping on the last quarter of them, then
-    trained again on all of them for the epochs the first run chose."""
+    trained again on all of them for the epochs the first run chose. With `epochs` (the count an earlier early-stopped
+    run of the same seed chose, from its log), only that second training runs: it starts from the seed alone, so it's
+    the same training the full run does after its early stopping."""
     starts = training_windows(df.index, last)
+    if epochs:
+        if verbose:
+            print(f"  training on all {len(starts):,} windows for the {epochs} epochs early stopping chose before")
+        final = TiDEForecaster(**settings).fit(df, starts, stop_after=epochs, verbose=verbose)
+        final.valid_losses, final.best_epochs = [], epochs
+        return final
     fit_part, valid = held_out(df.index, starts, last)
     first = TiDEForecaster(**settings).fit(df, fit_part, valid=valid, verbose=verbose)
     if verbose:
@@ -288,10 +300,15 @@ def fit_published(df, last, verbose=False, **settings):
     return final
 
 
-def tide_runs(df, calib_days, test_days, calibration_start, split_date, weather=None, verbose=True, run_seeds=seeds):
+def tide_runs(df, calib_days, test_days, calibration_start, split_date, weather=None, verbose=True, run_seeds=seeds,
+              epochs=None, checkpoint=None):
     """Each seed's TiDE forecasts for the calibration days (trained before them) and the test days (trained before the
     test year), with each weather: {weather: (calib runs, test runs)}. `run_seeds` (all by default) lets each machine
-    train some of the seeds: a seed gives the same model wherever and with whatever else it runs."""
+    train some of the seeds: a seed gives the same model wherever and with whatever else it runs. `epochs` ({seed:
+    (epochs before the calibration year, epochs before the test year)}) skips the early stopping for a seed whose
+    counts are known (fit_published). With `checkpoint` (a path prefix), each stage's forecasts are saved as soon as
+    they're made, and a stage whose file is already there isn't trained again, so a stopped run carries on from the
+    last finished stage."""
     from comparison import day_ahead_values
 
     values = {"archive": (None, None)}
@@ -301,13 +318,23 @@ def tide_runs(df, calib_days, test_days, calibration_start, split_date, weather=
     runs = {name: ([], []) for name in values}
     for seed in run_seeds:
         started = time.perf_counter()
-        print(f"tide seed {seed}: training on the days before {calibration_start}")
-        early = fit_published(df, calibration_start, verbose=verbose, seed=seed)
-        print(f"tide seed {seed}: training on the days before {split_date}")
-        final = fit_published(df, split_date, verbose=verbose, seed=seed)
-        for name, (calib_values, test_values) in values.items():
-            runs[name][0].append(early.predict(df, calib_days, calib_values))
-            runs[name][1].append(final.predict(df, test_days, test_values))
+        counts = (epochs or {}).get(seed, (None, None))
+        for stage, (last, days, epoch_count) in enumerate([(calibration_start, calib_days, counts[0]),
+                                                           (split_date, test_days, counts[1])]):
+            saved = Path(f"{checkpoint}.seed{seed}.stage{stage + 1}.npz") if checkpoint else None
+            if saved is not None and saved.exists():
+                with np.load(saved) as stored:
+                    forecasts = {name: stored[name] for name in values}
+                print(f"tide seed {seed}: stage {stage + 1} already done, read from {saved}")
+            else:
+                print(f"tide seed {seed}: training on the days before {last}")
+                model = fit_published(df, last, verbose=verbose, epochs=epoch_count, seed=seed)
+                forecasts = {name: model.predict(df, days, pair[stage]) for name, pair in values.items()}
+                if saved is not None:
+                    np.savez(saved, **forecasts)
+                    print(f"tide seed {seed}: stage {stage + 1} saved to {saved}")
+            for name in values:
+                runs[name][stage].append(forecasts[name])
         print(f"tide seed {seed}: done ({time.perf_counter() - started:.0f}s)")
     return {name: (np.stack(calib), np.stack(test)) for name, (calib, test) in runs.items()}
 
@@ -320,6 +347,9 @@ if __name__ == "__main__":
                         help="add TiDE forecasts made on other machines (every seed's file together)")
     parser.add_argument("--seeds", nargs="+", type=int, help=f"with --from-file: train only these seeds (default all: {list(seeds)})")
     parser.add_argument("--time-epoch", action="store_true", help="with --from-file: time one epoch, then stop")
+    parser.add_argument("--epochs", nargs=2, type=int, metavar=("BEFORE_CALIBRATION", "BEFORE_TEST"),
+                        help="with --from-file and one seed: the epochs that seed's early stopping already chose (from "
+                             "its log), so only the final trainings run")
     args = parser.parse_args()
 
     if args.from_file:
@@ -334,7 +364,11 @@ if __name__ == "__main__":
             began = time.perf_counter()
             TiDEForecaster().fit(df, starts, stop_after=1)
             raise SystemExit(f"one epoch over {len(starts):,} windows took {time.perf_counter() - began:.0f}s")
-        runs = tide_runs(df, calib_days, test_days, calibration_start, split_date, weather, run_seeds=run_seeds)
+        if args.epochs and len(run_seeds) != 1:
+            raise SystemExit("--epochs belongs to one seed: give it with --seeds and that seed alone")
+        runs = tide_runs(df, calib_days, test_days, calibration_start, split_date, weather, run_seeds=run_seeds,
+                         epochs={run_seeds[0]: tuple(args.epochs)} if args.epochs else None,
+                         checkpoint=f"{args.to_file}.stages")
         pd.concat([runs_frame(df.index, calib_days, test_days, *pair, run_seeds, name) for name, pair in runs.items()]
                   ).to_csv(args.to_file)
         raise SystemExit(f"saved {args.to_file} (seeds {run_seeds}), import it with --import and every seed's file")

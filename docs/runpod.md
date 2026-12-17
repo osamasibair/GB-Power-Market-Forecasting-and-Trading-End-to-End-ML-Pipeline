@@ -9,13 +9,15 @@ results are saved; only its disk is billed, a few cents a day, until it's termin
 
 | Model | Pods | Time per pod | GPU-hours |
 |---|---|---|---|
-| Chronos-2 (fine-tuned, plus the zero shot versions on seed 42's pod) | 3 | about 2 hours (from the timing run) | about 6 |
-| TiDE | 3 | about 2.5 to 5.5 hours (from the timing run) | about 8 to 16 |
+| Chronos-2 (fine-tuned, plus the zero shot versions on seed 42's pod) | 3 | about 1.5 hours (17 Dec 2026) | about 4.5 |
+| TiDE | 3 | about 6 to 9 hours (17 Dec 2026: the same 4090 ran an epoch 1.5 times faster on some machines than others) | about 18 to 27 |
+
+Run the timing check on the pod you rent before leaving a long run, and set any time limit from it, well above the slowest estimate: a run stopped before it finishes keeps only the stages it has saved (TiDE saves each stage; Chronos-2 saves nothing until the end).
 
 ## 1. Rent a pod
 
 RunPod → Pods → Deploy: **Secure Cloud**, **RTX 4090**, 1 GPU, the **RunPod Pytorch** template (any 2.x), container
-disk 30 GB, "Start Jupyter Notebook" on. When it's running: Connect → **Jupyter Lab**. Open a terminal in Jupyter Lab
+disk 30 GB, "Start Jupyter Notebook" on, and under Storage **Add volume → Volume disk, 30 GB** (it mounts at `/workspace`). Without the volume disk, `/workspace` is erased when the pod stops itself, the results with it. When it's running: Connect → **Jupyter Lab**. Open a terminal in Jupyter Lab
 for the commands below, and upload the three files from the Mac's `data/` folder (`gpu_input.csv.gz`,
 `gpu_input.csv.gz.dates.csv`, `gpu_input.csv.gz.day_ahead.csv.gz`) into `/workspace/input` with the upload button.
 
