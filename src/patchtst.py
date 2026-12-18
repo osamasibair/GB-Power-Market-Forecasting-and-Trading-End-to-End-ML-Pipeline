@@ -103,6 +103,9 @@ def pinball_loss(predicted, actual, scale):
 
 
 class PatchTSTForecaster:
+    network = PatchTST  # the network it trains; src/own_patchtst.py swaps in the one with the cross attention head
+    saved_as = "official"  # the mark its saved models carry, so another network's can't be loaded by mistake
+
     def __init__(self, **settings):
         unknown = set(settings) - set(defaults)
         if unknown:
@@ -157,7 +160,7 @@ class PatchTSTForecaster:
                                                                    + np.arange(-gap_steps, horizon))]
 
         torch.manual_seed(s["seed"])
-        self.net = PatchTST(len(self.columns()), **{name: s[name] for name in architecture})
+        self.net = self.network(len(self.columns()), **{name: s[name] for name in architecture})
         self.net.scale.copy_(torch.tensor([demand.mean(), demand.std()]))
         where = device()
         net = self.net.to(where)
@@ -228,33 +231,36 @@ class PatchTSTForecaster:
         return sort_quantiles(out.numpy()[:, gap_steps:, :])
 
     def save(self, path, **extra):
-        torch.save({"official": True, "settings": self.settings, "state": self.net.state_dict(),
+        torch.save({self.saved_as: True, "settings": self.settings, "state": self.net.state_dict(),
                     "input_mean": self.input_mean.tolist(), "input_std": self.input_std.tolist(),
                     "best_epochs": self.best_epochs, **extra}, path)
 
     @classmethod
     def load(cls, path):
         saved = torch.load(path)
-        if not saved.get("official"):
-            raise SystemExit(f"{path} is from the earlier PatchTST, not the official one: train it again")
+        if not saved.get(cls.saved_as):
+            raise SystemExit(f"{path} is from the earlier PatchTST or another network, not this one ({cls.saved_as}): "
+                             "train it again")
         model = cls(**saved["settings"])
         model.input_mean = np.array(saved["input_mean"], dtype=np.float32)
         model.input_std = np.array(saved["input_std"], dtype=np.float32)
         model.best_epochs = saved["best_epochs"]
-        model.net = PatchTST(len(model.input_mean), **{name: model.settings[name] for name in architecture})
+        model.net = cls.network(len(model.input_mean), **{name: model.settings[name] for name in architecture})
         model.net.load_state_dict(saved["state"])
         model.net.eval()
         return model, saved
 
 
-def fit_published(df, last, verbose=False, **settings):
+def fit_published(df, last, verbose=False, forecaster=None, **settings):
     """PatchTST trained as published, on the training days before `last`: early stopping on the last quarter of them,
-    then trained again on all of them, its schedule unchanged, stopping after the epochs the first run chose."""
+    then trained again on all of them, its schedule unchanged, stopping after the epochs the first run chose.
+    `forecaster` is the class trained (PatchTSTForecaster unless given)."""
+    forecaster = forecaster or PatchTSTForecaster
     starts = training_windows(df.index, last)
     fit_part, valid = held_out(df.index, starts, last)
-    first = PatchTSTForecaster(**settings).fit(df, fit_part, valid=valid, verbose=verbose)
+    first = forecaster(**settings).fit(df, fit_part, valid=valid, verbose=verbose)
     if verbose:
         print(f"  early stopping chose {first.best_epochs} epochs; training again on all {len(starts):,} windows")
-    final = PatchTSTForecaster(**settings).fit(df, starts, stop_after=first.best_epochs, verbose=verbose)
+    final = forecaster(**settings).fit(df, starts, stop_after=first.best_epochs, verbose=verbose)
     final.valid_losses = first.valid_losses
     return final

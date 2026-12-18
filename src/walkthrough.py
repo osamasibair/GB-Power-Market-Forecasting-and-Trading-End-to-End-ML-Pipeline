@@ -1,8 +1,8 @@
-"""Save what this project's own PatchTST (src/own_patchtst.py) does inside for every test day, for the dashboard's
-"Inside the Transformer" page: the week of demand it reads, how RevIN rescales that week, and how much each of
-tomorrow's 48 half hours attends to each of the patches of the week through the cross attention head. It's the tuned
-version (experiments/tuning/tune_patchtst.py: its settings chosen on the four quarters before the calibration year,
-the head fixed by design).
+"""Save what this project's own PatchTST (src/own_patchtst.py: the official PatchTST with a cross attention head) does
+inside for every test day, for the dashboard's "Inside the Transformer" page: the week of demand it reads, how RevIN
+rescales that week, and how much each of tomorrow's 48 half hours attends to each of the patches of the week through
+the cross attention head. It's the tuned version (experiments/tuning/tune_patchtst.py: its settings chosen on the four
+quarters before the calibration year, the head fixed by design).
 The deployed dashboard has no PyTorch, so this is worked out once here, from seed 42's model trained before the test
 year, and saved:
 - transformer_inputs: one row per test day, with the week of demand it read and the RevIN mean, spread and weights
@@ -23,20 +23,23 @@ influence_path = Path("docs") / "own_patchtst_influence.png"
 
 
 def walkthrough(model, df, starts):
-    """The inputs and the cross attention of `model` for the forecast days starting at `starts`."""
+    """The inputs and the cross attention of `model` (src/own_patchtst.py) for the forecast days starting at `starts`.
+    The official model scales the week once by the training data's mean and spread, then its RevIN (without learned
+    weights) by the week's own: together, the week's own mean and spread in MW, which are what is saved."""
     net = model.net
-    if net.pooling != "attention":
-        raise SystemExit("the walkthrough needs the cross attention head, train the own PatchTST with pooling attention")
+    if not hasattr(net, "attention"):
+        raise SystemExit("the walkthrough needs the own PatchTST with the cross attention head (src/own_patchtst.py)")
     history, future, _ = model.tensors(df, starts)
+    revin = net.official.model.revin_layer
+    scale_mean, scale_std = (float(v) for v in net.scale)
     net.keep_attention = True
     weights, means, stds = [], [], []
     with torch.no_grad():
         for h, f in zip(history.split(256), future.split(256)):
             net(h, f)
-            weights.append(net.attention)  # averaged over the heads, shape (days, 48, patches)
-            _, mean, std = net.normalise(h)
-            means.append(mean[:, 0])
-            stds.append(std[:, 0])
+            weights.append(net.attention[:, gap_steps:, :])  # the forecast day's 48 half hours, averaged over the heads
+            means.append(scale_mean + scale_std * revin.mean[:, 0, 0])
+            stds.append(scale_std * revin.stdev[:, 0, 0])
     net.keep_attention = False
     weights = torch.cat(weights).numpy()
 
@@ -46,10 +49,10 @@ def walkthrough(model, df, starts):
     inputs.insert(0, "history_start", df.index[starts - gap_steps - history_steps])
     inputs.insert(1, "mean", torch.cat(means).numpy())
     inputs.insert(2, "std", torch.cat(stds).numpy())
-    inputs.insert(3, "revin_weight", float(net.revin.weight.detach()))
-    inputs.insert(4, "revin_bias", float(net.revin.bias.detach()))
-    inputs.insert(5, "patch_len", net.patch_len)
-    inputs.insert(6, "stride", net.stride)
+    inputs.insert(3, "revin_weight", 1.0)  # the official RevIN has no learned weights (affine off)
+    inputs.insert(4, "revin_bias", 0.0)
+    inputs.insert(5, "patch_len", model.settings["patch_len"])
+    inputs.insert(6, "stride", model.settings["stride"])
 
     times = df.index[(np.asarray(starts)[:, None] + np.arange(horizon)).ravel()]
     attention = pd.DataFrame(weights.reshape(-1, weights.shape[-1]), index=pd.Index(times, name="timestamp"),

@@ -33,7 +33,31 @@ def test_the_own_patchtsts_first_trial_is_its_own_defaults_and_every_searched_se
     assert set(tune.search) <= set(defaults)
     trial = optuna.trial.FixedTrial({name: defaults[name] for name in tune.search})
     suggested = tune.suggest(trial)
-    assert all(suggested[name] == defaults[name] for name in [*tune.search, "stride"])
+    assert all(suggested[name] == defaults[name] for name in [*tune.search, "stride", "d_ff"])
+    assert tune.best_settings(trial) == {name: defaults[name] for name in [*tune.search, "stride", "d_ff"]}
+
+
+def test_the_defaults_are_queued_once_however_many_workers_start():
+    import optuna
+
+    tune = load("tune_patchtst")
+    study = optuna.create_study()
+    tune.add_default_trial(study)
+    tune.add_default_trial(study)
+    assert len(study.trials) == 1 and study.trials[0].system_attrs["fixed_params"] == tune.default_params()
+
+
+def test_workers_stop_once_the_study_has_its_trials(monkeypatch):
+    import optuna
+
+    tune = load("tune_patchtst")
+    study = optuna.create_study()
+    study.enqueue_trial(tune.default_params())
+    monkeypatch.setattr(tune, "objective", lambda trial, df, parts: sum(tune.suggest(trial)[k] for k in ("dropout",)))
+    tune.run_trials(study, None, None, trials=3)
+    assert len(study.trials) == 3 and tune.is_default(study.trials[0])
+    tune.run_trials(study, None, None, trials=3)  # a second worker finds the study full and starts none
+    assert len(study.trials) == 3
 
 
 def test_lightgbm_trials_score_the_pinball_loss_of_all_three_quantile_models():

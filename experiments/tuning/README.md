@@ -14,11 +14,12 @@ never used to choose anything.
 - `tune_lightgbm.py`: LightGBM, 40 Optuna trials (number of trees, learning rate, leaves, minimum rows per leaf, row
   and column sampling, L2 penalty), starting from its library defaults (the comparison's LightGBM). Runs on the Mac in
   about 1.5 to 4 hours. Results: the `lightgbm_tuned_forecasts` table and `docs/lightgbm_tuning.png`.
-- `tune_patchtst.py`: this project's own PatchTST implementation (`src/own_patchtst.py`, with its cross attention
-  head, fixed by design), 40 Optuna trials (learning rate, weight decay, dropout, model size, layers, patch length,
-  batch size, lags) with median pruning, starting from its own defaults. The tuned version is the Inside the
-  Transformer page's model.
-  Needs a GPU, so it runs from the exported file (`notebooks/kaggle_gpu_models.ipynb`). Results: the
+- `tune_patchtst.py`: this project's own PatchTST (`src/own_patchtst.py`: the official PatchTST with its flatten head
+  replaced by a cross attention head, fixed by design), 40 Optuna trials over the official model's settings (learning
+  rate, dropout, model size, layers, patch length, batch size) with median pruning, starting from the published
+  settings. The tuned version is the Inside the Transformer page's model.
+  Needs a GPU, so it runs from the exported file (`notebooks/kaggle_own_patchtst.ipynb`, the trials shared by both
+  GPUs). Results: the
   `own_patchtst_tuned_forecasts` table and `docs/patchtst_tuning.png`.
 
 ```bash

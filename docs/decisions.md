@@ -67,12 +67,16 @@ so the comparison is about the models alone. Approved 30 Nov 2026.
 Every model in the project, in the comparison or not, trains on the same data (the GB-wide weather), on the same
 training days, with three seeds, both weathers and the same calibration.
 
-- **The tuning experiments** (experiments/tuning/): LightGBM and this project's own PatchTST implementation, each
-  searched with 40 Optuna trials, starting from their defaults. Reported in their own README
+- **The tuning experiments** (experiments/tuning/): LightGBM and this project's own PatchTST (the official PatchTST
+  with its flatten head replaced by a cross attention head), each searched with 40 Optuna trials, starting from their
+  defaults (the official model's published settings, for the own PatchTST). Reported in their own README
   section, not in the comparison or the headlines. The earlier version, on London weather, is at the git tag
   `own-patchtst-and-tuning` (commit ca8e3df).
-- **The Inside the Transformer page** walks through this project's own PatchTST implementation (src/own_patchtst.py)
-  in its tuned version, labelled as such: its cross attention head, fixed by design, shows where each of tomorrow's
+- **The own PatchTST** (src/own_patchtst.py) is the official PatchTST, its code, published settings and training,
+  with one part changed: its flatten head is replaced by a cross attention head. Everything else is the official
+  model's, so the two differ by the head alone. The version written from the paper with its own encoder, size and
+  training, used until 18 Dec 2026, is in the git history (commit 2397fab).
+- **The Inside the Transformer page** walks through the own PatchTST in its tuned version, labelled as such: its cross attention head, fixed by design, shows where each of tomorrow's
   half hours looks, which the official model can't, and its other settings are chosen by the tuning experiment. The head was first kept after it scored best on the test year, in the earlier setup; it is now
   fixed for what it shows, not chosen by any score. The comparison, the blends and the live system use the official
   PatchTST.

@@ -4,109 +4,119 @@ import pytest
 import torch
 from synthetic import make_features
 
+import patchtst
 from forecast_windows import (
     day_windows,
-    held_out,
     history_steps,
     horizon,
     names,
-    training_windows,
+    steps_ahead,
+    windows,
 )
 from own_patchtst import (
+    CrossAttentionHead,
     PatchTST,
     PatchTSTForecaster,
-    RevIN,
     defaults,
     fit_own,
     own_runs,
-    same_time,
-    training_starts,
 )
 
 torch.set_num_threads(1)
-small = {"d_model": 16, "hidden": 32}
+small = {"d_model": 16, "heads": 4, "d_ff": 32, "batch_size": 64}
 
 
-def test_its_own_defaults_are_the_ones_it_was_written_with():
-    assert {k: defaults[k] for k in ("patch_len", "stride", "d_model", "heads", "layers", "pooling", "learning_rate",
-                                     "batch_size", "max_epochs", "patience", "train_stride")} == {
-        "patch_len": 24, "stride": 12, "d_model": 64, "heads": 4, "layers": 2, "pooling": "attention",
-        "learning_rate": 1e-3, "batch_size": 128, "max_epochs": 40, "patience": 6, "train_stride": 2}
+def test_its_defaults_are_the_official_patchtsts_published_settings():
+    assert defaults == patchtst.defaults
 
 
-def test_revin_round_trip_returns_the_original_values():
-    revin = RevIN()
-    x = torch.randn(4, 336) * 3000 + 30000
-    normalised, mean, std = revin.normalise(x)
-    restored = revin.denormalise(normalised[:, :48, None], mean, std)[..., 0]
-    assert torch.allclose(restored, x[:, :48], rtol=1e-4)
-
-
-@pytest.mark.parametrize("pooling", ["flatten", "mean", "attention"])
-def test_every_pooling_gives_forecasts_whose_quantiles_never_cross(pooling):
+def test_it_is_the_official_model_with_only_the_head_replaced():
     torch.manual_seed(0)
-    net = PatchTST(n_covariates=len(names), pooling=pooling)
-    out = net(torch.randn(8, history_steps) * 3000 + 30000, torch.randn(8, horizon, len(names)))
-    assert out.shape == (8, horizon, 3)
-    assert (out[..., 0] <= out[..., 1]).all() and (out[..., 1] <= out[..., 2]).all()
+    own, official = PatchTST(len(names)), patchtst.PatchTST(len(names))
+    own_keys, official_keys = set(own.state_dict()), set(official.state_dict())
+    head = "official.model.head."
+    assert {k for k in official_keys - own_keys} == {head + "linear.weight", head + "linear.bias"}
+    assert all(k.startswith(head) for k in own_keys - official_keys)
+    assert isinstance(own.official.model.head, CrossAttentionHead)
+    assert type(own.official) is type(official.official)  # the official PatchTST model class, its encoder unchanged
+    for name, module in official.official.model.named_children():
+        if name != "head":
+            assert type(getattr(own.official.model, name)) is type(module)
+    assert type(own.inputs) is type(official.inputs)  # the same fixed input path for the weather and calendar
 
 
-def test_each_forecast_half_hour_spreads_its_attention_over_the_27_patches():
+def test_it_forecasts_the_80_half_hours_from_the_cutoff_in_mw_and_each_attends_over_the_official_patches():
+    torch.manual_seed(0)
     net = PatchTST(len(names)).eval()
     net.keep_attention = True
-    net(torch.randn(2, history_steps) * 3000 + 30000, torch.randn(2, horizon, len(names)))
-    assert net.attention.shape == (2, horizon, 27)
-    assert torch.allclose(net.attention.sum(dim=-1), torch.ones(2, horizon))
+    out = net(torch.randn(2, history_steps) * 3000 + 30000, torch.randn(2, steps_ahead, len(names)))
+    patches = (history_steps - 16) // 8 + 1 + 1  # the official count, one more for its padding at the end
+    assert out.shape == (2, steps_ahead, 3)
+    assert net.attention.shape == (2, steps_ahead, patches)
+    assert torch.allclose(net.attention.sum(dim=-1), torch.ones(2, steps_ahead))
+    assert net.head.future is None  # the inputs are only held for the length of a call
 
 
-def test_same_time_lags_are_the_demand_2_and_7_days_before_each_forecast_half_hour():
-    from forecast_windows import arrays
-
-    df = make_features(days=20)
-    start = day_windows(df.index)[:1]
-    history, _, _ = arrays(df, start)
-    lags = same_time(torch.from_numpy(history))
-    demand = df["demand"].to_numpy(dtype=np.float32)
-    assert np.allclose(lags[0, :, 0], demand[start[0] - 96:start[0] - 96 + horizon])
-    assert np.allclose(lags[0, :, 1], demand[start[0] - 336:start[0] - 336 + horizon])
+def test_the_head_refuses_to_run_without_the_forecast_half_hours_inputs():
+    net = PatchTST(len(names)).eval()
+    with pytest.raises(RuntimeError):
+        net.head(torch.randn(1, 1, 128, 42))
 
 
-def test_it_reads_every_weather_and_calendar_input_for_the_forecast_day_only():
-    df = make_features(days=30)
-    model = PatchTSTForecaster(max_epochs=1, **small).fit(df, day_windows(df.index)[:-2])
-    history, future, actual = model.tensors(df, day_windows(df.index)[-2:])
-    assert history.shape == (2, history_steps) and future.shape == (2, horizon, len(names))
-    assert np.allclose(actual[0].numpy(), df["demand"].to_numpy()[day_windows(df.index)[-2]:][:horizon])
+def test_each_half_hours_forecast_depends_on_its_own_inputs():
+    torch.manual_seed(0)
+    net = PatchTST(len(names)).eval()
+    history = torch.randn(1, history_steps) * 3000 + 30000
+    future = torch.randn(1, steps_ahead, len(names))
+    changed = future.clone()
+    changed[0, 50] += 3.0
+    with torch.no_grad():
+        moved = (net(history, changed) - net(history, future)).abs().sum(dim=-1)[0]
+    assert moved[50] > 0 and torch.all(moved[:50] == 0) and torch.all(moved[51:] == 0)
+
+
+def test_it_trains_with_the_official_loop_and_early_stopping(monkeypatch):
+    seen = []
+
+    def record(df, last, verbose=False, forecaster=None, **settings):
+        seen.append((last, forecaster, settings))
+        return "model"
+
+    monkeypatch.setattr("own_patchtst.fit_published", record)
+    assert fit_own("df", "2024-09-01", d_model=64) == "model"
+    assert seen == [("2024-09-01", PatchTSTForecaster, {"d_model": 64})]
+    assert issubclass(PatchTSTForecaster, patchtst.PatchTSTForecaster) and PatchTSTForecaster.network is PatchTST
 
 
 def test_same_seed_gives_the_same_forecast_and_saving_keeps_it(tmp_path):
     df = make_features(days=30)
-    starts, test = day_windows(df.index)[:-2], day_windows(df.index)[-2:]
-    first = PatchTSTForecaster(max_epochs=1, **small).fit(df, starts)
-    second = PatchTSTForecaster(max_epochs=1, **small).fit(df, starts)
+    starts, test = windows(df.index, stride=8), day_windows(df.index)[-2:]
+    first = PatchTSTForecaster(epochs=1, **small).fit(df, starts)
+    second = PatchTSTForecaster(epochs=1, **small).fit(df, starts)
     assert np.allclose(first.predict(df, test), second.predict(df, test))
     first.save(tmp_path / "own.pt", split_date="2024-01-30")
     loaded, saved = PatchTSTForecaster.load(tmp_path / "own.pt")
     assert saved["split_date"] == "2024-01-30" and np.allclose(first.predict(df, test), loaded.predict(df, test))
+    assert isinstance(loaded.net.head, CrossAttentionHead)
 
 
-def test_it_trains_on_the_same_days_as_every_model_every_second_window_with_the_last_quarter_held_out(monkeypatch):
-    df = make_features(start="2023-01-08", days=40)
-    last = "2023-02-14"
-    seen = []
-    real = PatchTSTForecaster.fit
+def test_a_saved_official_patchtst_is_not_loaded_as_this_one_or_the_other_way_round(tmp_path):
+    df = make_features(days=30)
+    starts = windows(df.index, stride=8)
+    patchtst.PatchTSTForecaster(epochs=1, **small).fit(df, starts).save(tmp_path / "official.pt")
+    PatchTSTForecaster(epochs=1, **small).fit(df, starts).save(tmp_path / "own.pt")
+    with pytest.raises(SystemExit):
+        PatchTSTForecaster.load(tmp_path / "official.pt")
+    with pytest.raises(SystemExit):
+        patchtst.PatchTSTForecaster.load(tmp_path / "own.pt")
 
-    def record(self, df, starts, valid=None, epochs=None, **kwargs):
-        seen.append((np.asarray(starts), None if valid is None else np.asarray(valid), epochs))
-        return real(self, df, starts, valid=valid, epochs=epochs if epochs else 1, **kwargs)
 
-    monkeypatch.setattr(PatchTSTForecaster, "fit", record)
-    model = fit_own(df, last, max_epochs=1, **small)
-    every = training_windows(df.index, last)
-    assert np.array_equal(training_starts(df.index, last), every[::2])
-    fit_part, valid = held_out(df.index, every[::2], last)
-    assert np.array_equal(seen[0][0], fit_part) and np.array_equal(seen[0][1], valid)
-    assert np.array_equal(seen[1][0], every[::2]) and seen[1][1] is None and seen[1][2] == model.best_epochs
+def test_a_seed_gives_the_same_model_after_another_seed_has_run():
+    df = make_features(days=30)
+    starts, test = windows(df.index, stride=8), day_windows(df.index)[-2:]
+    alone = PatchTSTForecaster(epochs=1, seed=1, **small).fit(df, starts).predict(df, test)
+    PatchTSTForecaster(epochs=1, seed=42, **small).fit(df, starts)
+    assert np.array_equal(alone, PatchTSTForecaster(epochs=1, seed=1, **small).fit(df, starts).predict(df, test))
 
 
 def test_runs_give_every_seed_with_each_weather_and_the_day_ahead_weather_changes_the_forecasts(tmp_path):
@@ -120,29 +130,9 @@ def test_runs_give_every_seed_with_each_weather_and_the_day_ahead_weather_change
         name, lead = column.rsplit("_previous_day", 1)
         weather[column] = df[name].to_numpy() + 5.0 * int(lead)
     runs = own_runs(df, calib_days, test_days, "2023-02-14", "2023-02-20", weather,
-                    settings={"max_epochs": 1, **small}, save_to=tmp_path, verbose=False)
+                    settings={"epochs": 1, "patience": 1, **small}, save_to=tmp_path, verbose=False)
     assert set(runs) == {"archive", "day_ahead"}
     calib, test = runs["archive"]
     assert calib.shape == (3, len(calib_days), horizon, 3) and test.shape == (3, len(test_days), horizon, 3)
     assert not np.allclose(runs["day_ahead"][1], test)
     assert sorted(p.name for p in tmp_path.iterdir()) == [f"own_patchtst_seed{s}.pt" for s in sorted((42, 1, 2))]
-
-
-def test_a_seed_gives_the_same_model_after_another_seed_has_run():
-    df = make_features(days=30)
-    starts, test = day_windows(df.index)[:-2], day_windows(df.index)[-2:]
-    alone = PatchTSTForecaster(max_epochs=1, seed=1, **small).fit(df, starts).predict(df, test)
-    PatchTSTForecaster(max_epochs=1, seed=42, **small).fit(df, starts)
-    assert np.array_equal(alone, PatchTSTForecaster(max_epochs=1, seed=1, **small).fit(df, starts).predict(df, test))
-
-
-def test_an_input_never_seen_changing_in_training_stays_on_its_own_scale():
-    df = make_features(start="2024-02-01", days=40)  # no Christmas in the training days
-    starts = day_windows(df.index)
-    model = PatchTSTForecaster(max_epochs=1, **small).fit(df, starts)
-    christmas = names.index("is_christmas")
-    assert model.cov_std[christmas] == 1.0 and model.cov_mean[christmas] == 0.0
-    shown = df.copy()
-    shown["is_christmas"] = 1
-    _, future, _ = model.tensors(shown, starts[-1:])
-    assert np.allclose(future[..., christmas].numpy(), 1.0)

@@ -1,6 +1,7 @@
-"""Inside the Transformer: a step by step walk through what the PatchTST implemented for this project from the paper
-does for one test day, from the week it reads to the forecast it makes, using its real inputs and attention. It's this
-project's own implementation, not the official PatchTST in the model comparison (src/walkthrough.py)."""
+"""Inside the Transformer: a step by step walk through what this project's own PatchTST (the official PatchTST with its
+flatten head replaced by a cross attention head) does for one test day, from the week it reads to the forecast it
+makes, using its real inputs and attention. It isn't the model in the comparison, the official PatchTST with its own
+head (src/walkthrough.py)."""
 import altair as alt
 import numpy as np
 import pandas as pd
@@ -99,7 +100,7 @@ def heatmap(attention, patches):
     data = data.assign(forecast_time=data.index.strftime("%H:%M")).melt("forecast_time", var_name="patch", value_name="weight")
     data = data.merge(patches[["patch", "start", "end"]], on="patch")
     return alt.Chart(data).mark_rect().encode(
-        x=alt.X("patch:O", title=f"Patch of the past week (1 is the oldest, {len(patches)} ends at the 08:00 cutoff)",
+        x=alt.X("patch:O", title=f"Patch of the past week (1 is the oldest, {len(patches)} the most recent)",
                 axis=alt.Axis(labelAngle=0)),
         y=alt.Y("forecast_time:O", title="Forecast time tomorrow", axis=alt.Axis(values=[f"{h:02d}:00" for h in range(0, 24, 3)])),
         color=alt.Color("weight:Q", title="Attention", scale=alt.Scale(scheme="blues")),
@@ -135,12 +136,12 @@ def output_chart(day_forecast):
 
 
 st.title("Inside The Transformer")
-st.caption("A step by step walk through what PatchTST, the transformer implemented from the paper and trained from scratch for this "
-           "project, does to forecast one day, using the real inputs and attention of the trained model on a test day. Pick a "
+st.caption("A step by step walk through what PatchTST, the transformer trained from scratch on this project's data, does to "
+           "forecast one day, using the real inputs and attention of the trained model on a test day. Pick a "
            "day, then step through it.")
-st.info("This is this project's own implementation of PatchTST, with its own cross attention head, which shows clearly where "
+st.info("This is the official PatchTST with its flatten head replaced by a cross attention head, which shows clearly where "
         "each of tomorrow's half hours looks in the past week. It isn't the model in the comparison: that is the official "
-        "PatchTST at its published settings, on the Gradient Boosting vs Deep Learning page.")
+        "PatchTST at its published settings with its own head, on the Gradient Boosting vs Deep Learning page.")
 
 loaded = load()
 if loaded is None:
@@ -197,8 +198,7 @@ if shown >= 2:
     st.altair_chart(week_chart(week, "scaled", "Rescaled demand", domain=domain), width="stretch")
     st.caption("RevIN subtracts the week's average and divides by its spread, so the model learns the shape of demand rather "
                "than its level, and copes when demand is higher in winter or drifts between years. The same numbers are "
-               "used to scale the forecast back to MW at the end. Without it, coverage of the 80% range fell to 75.9% in "
-               "the ablations.")
+               "used to scale the forecast back to MW at the end.")
 
 if shown >= 3:
     st.subheader(step_titles[2])
@@ -207,7 +207,8 @@ if shown >= 3:
     st.altair_chart(week_chart(week, "scaled", "Rescaled demand", domain=domain).properties(height=200), width="stretch")
     st.altair_chart(lanes_chart(patches, domain), width="stretch")
     st.caption(f"The week is cut into {n_patches} patches of {patch_hours} hours, each starting {stride_hours} hours after "
-               "the last, so neighbouring patches overlap by half (shown in two rows). Each patch becomes one token, like a "
+               "the last, so neighbouring patches overlap by half (shown in two rows); as in the official code, the week's last "
+               "half hour is repeated to fill the final patch. Each patch becomes one token, like a "
                "word in a sentence, and the encoder lets every patch compare itself with every other patch of the week.")
 
 if shown >= 4:
