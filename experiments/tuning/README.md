@@ -16,10 +16,10 @@ never used to choose anything.
   about 1.5 to 4 hours. Results: the `lightgbm_tuned_forecasts` table and `docs/lightgbm_tuning.png`.
 - `tune_patchtst.py`: this project's own PatchTST (`src/own_patchtst.py`: the official PatchTST with its flatten head
   replaced by a cross attention head, fixed by design), 40 Optuna trials over the official model's settings (learning
-  rate, dropout, model size, layers, patch length, batch size) with median pruning, starting from the published
-  settings. The tuned version is the Inside the Transformer page's model.
-  Needs a GPU, so it runs from the exported file (`notebooks/kaggle_own_patchtst.ipynb`, the trials shared by both
-  GPUs). Results: the
+  rate, dropout, model size, layers, patch length, batch size), starting from the published settings, run exactly as
+  `tune_lightgbm.py` runs: every trial scored on all four periods, 40 finished trials, one process, sampler seed 42.
+  The tuned version is the Inside the Transformer page's model.
+  Needs a GPU, so it runs from the exported file (`notebooks/kaggle_own_patchtst.ipynb`, on one GPU). Results: the
   `own_patchtst_tuned_forecasts` table and `docs/patchtst_tuning.png`.
 
 ```bash

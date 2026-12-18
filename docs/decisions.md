@@ -84,7 +84,10 @@ training days, with three seeds, both weathers and the same calibration.
   before the calibration year (September 2023 to August 2024, forecast_windows.tuning_folds). For each, the trial is
   trained exactly as the chosen settings are trained afterwards, on the training days before it, and scored by the
   mean pinball loss (MW) of its 10%, 50% and 90% forecasts; its score is the average over the four (rolling origin),
-  so a setting has to hold across seasons. Early stopping uses the last quarter of each period's training days. The
+  so a setting has to hold across seasons. Early stopping uses the last quarter of each period's training days. Both
+  run the same way: every trial scored on all four periods (none stopped early), 40 finished trials, one process,
+  sampler seed 42. The PatchTST tuning was first run on 18 Dec 2026 stopping poor trials early and on two GPUs; it was
+  run again this way to match LightGBM's, and the first run is kept on record. The
   calibration year only calibrates the ranges and the test year is never used to choose anything.
 
 ## Ablations (after the comparison, fixed in advance)

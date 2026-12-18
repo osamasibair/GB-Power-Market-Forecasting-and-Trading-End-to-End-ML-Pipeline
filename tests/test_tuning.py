@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
+import pytest
 from synthetic import make_features
 
 tuning = Path(__file__).resolve().parents[1] / "experiments" / "tuning"
@@ -37,7 +38,7 @@ def test_the_own_patchtsts_first_trial_is_its_own_defaults_and_every_searched_se
     assert tune.best_settings(trial) == {name: defaults[name] for name in [*tune.search, "stride", "d_ff"]}
 
 
-def test_the_defaults_are_queued_once_however_many_workers_start():
+def test_the_defaults_are_queued_once():
     import optuna
 
     tune = load("tune_patchtst")
@@ -47,17 +48,42 @@ def test_the_defaults_are_queued_once_however_many_workers_start():
     assert len(study.trials) == 1 and study.trials[0].system_attrs["fixed_params"] == tune.default_params()
 
 
-def test_workers_stop_once_the_study_has_its_trials(monkeypatch):
+def test_both_tunings_run_the_same_way_no_trial_stopped_early_and_40_finished_trials(tmp_path):
+    import inspect
+
+    import optuna
+
+    lightgbm, patchtst = load("tune_lightgbm"), load("tune_patchtst")
+    study = patchtst.make_study(f"sqlite:///{tmp_path / 'study.db'}")
+    assert isinstance(study.pruner, optuna.pruners.NopPruner)
+    assert isinstance(study.sampler, optuna.samplers.TPESampler)
+    for tune in (lightgbm, patchtst):
+        source = inspect.getsource(tune)
+        assert "should_prune" not in source and "MedianPruner" not in source
+        assert "TPESampler(seed=42)" in source
+
+
+def test_the_patchtst_tuning_runs_until_40_trials_have_finished(monkeypatch):
     import optuna
 
     tune = load("tune_patchtst")
-    study = optuna.create_study()
-    study.enqueue_trial(tune.default_params())
-    monkeypatch.setattr(tune, "objective", lambda trial, df, parts: sum(tune.suggest(trial)[k] for k in ("dropout",)))
-    tune.run_trials(study, None, None, trials=3)
-    assert len(study.trials) == 3 and tune.is_default(study.trials[0])
-    tune.run_trials(study, None, None, trials=3)  # a second worker finds the study full and starts none
-    assert len(study.trials) == 3
+    study = optuna.create_study(pruner=optuna.pruners.NopPruner())
+    tune.add_default_trial(study)
+    calls = []
+
+    def fake(trial, df, parts):
+        calls.append(trial.number)
+        if len(calls) == 2:
+            raise ValueError("a trial that fails doesn't count as finished")
+        return tune.suggest(trial)["dropout"]
+
+    monkeypatch.setattr(tune, "objective", fake)
+    with pytest.raises(ValueError):
+        tune.run_trials(study, None, None, trials=4)
+    tune.run_trials(study, None, None, trials=4)  # run again, as after a stop: it carries on to 4 finished
+    assert tune.finished(study) == 4 and tune.is_default(study.trials[0])
+    tune.run_trials(study, None, None, trials=4)
+    assert tune.finished(study) == 4
 
 
 def test_lightgbm_trials_score_the_pinball_loss_of_all_three_quantile_models():

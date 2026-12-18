@@ -7,10 +7,13 @@ on four periods, the quarters of the year before the calibration year (forecast_
 trial is trained exactly as the chosen settings are trained afterwards (src/own_patchtst.py's fit_own, the official
 PatchTST's training), on the training days before it, stopping early on their last quarter, then again on all of them,
 and scored by the mean pinball loss (MW) of its 10%, 50% and 90% forecasts on the period's forecast days. A trial's
-score is the average over the four, the score LightGBM's tuning uses too. A trial whose average so far is worse than
-the median of earlier trials after the same number of periods is stopped early (median pruning). The calibration year
-only calibrates the ranges and the test year is never used to choose anything. The first trial is the official
-model's published settings, the defaults, so the gain from tuning is visible.
+score is the average over the four, the score LightGBM's tuning uses too. It runs exactly as LightGBM's tuning
+(experiments/tuning/tune_lightgbm.py) does: every trial is scored on all four periods (none is stopped early), the
+study runs until 40 trials have finished, in one process, with the sampler's seed 42. The calibration year only
+calibrates the ranges and the test year is never used to choose anything. The first trial is the official model's
+published settings, the defaults, so the gain from tuning is visible. A first run on 18 Dec 2026 stopped poor trials
+early and shared the trials between two GPUs, unlike LightGBM's tuning; it was run again this way to match it, and
+the first run's study and results are kept on record.
 
 The winning settings are then trained exactly as the default one is (src/own_patchtst.py's own_runs): three seeds, both
 weathers, the same calibration. They are the Inside the Transformer page's model (src/walkthrough.py). The results go
@@ -21,9 +24,7 @@ running the same command again:
     python experiments/tuning/tune_patchtst.py --from-file gpu_input.csv.gz --study optuna_own_patchtst.db \
         --to-file own_patchtst_tuned_runs.csv.gz                                                   # on the GPU
     python experiments/tuning/tune_patchtst.py --import own_patchtst_tuned_runs.csv.gz --study optuna_own_patchtst.db
-                                                                                                   # here
-Two GPUs can share the trials: start a worker on each (--worker 0 and --worker 1, the same --study, each with its own
-GPU in PATCHTST_DEVICE), which stop once the study has its 40 trials; then the command above trains the winner."""
+                                                                                                   # here"""
 import argparse
 import json
 import sys
@@ -37,7 +38,7 @@ import optuna
 
 warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
 docs = Path("docs")
-study_name = "own-patchtst-official-cross-attention-folds"
+study_name = "own-patchtst-official-cross-attention-folds-full"
 table = "own_patchtst_tuned_forecasts"
 search = ["learning_rate", "dropout", "d_model", "layers", "patch_len", "batch_size"]
 
@@ -109,15 +110,12 @@ def objective(trial, df, parts):
 
     settings = suggest(trial)
     started, losses, mapes, epochs = time.perf_counter(), [], [], []
-    for step, (start, days, actual) in enumerate(parts):
+    for start, days, actual in parts:
         model = fit_own(df, start, **settings)
         forecasts = model.predict(df, days).reshape(-1, 3)
         losses.append(period_loss(forecasts, actual))
         mapes.append(float(metrics(actual, forecasts[:, 1])["mape"]))
         epochs.append(model.best_epochs)
-        trial.report(float(np.mean(losses)), step)
-        if trial.should_prune():
-            raise optuna.TrialPruned()
     trial.set_user_attr("fold_losses", losses)
     trial.set_user_attr("mape", float(np.mean(mapes)))
     trial.set_user_attr("best_epoch", float(np.mean(epochs)))
@@ -137,8 +135,7 @@ def report_study(study):
     done = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
     if not done:
         raise SystemExit("no finished trials yet")
-    pruned = sum(t.state == optuna.trial.TrialState.PRUNED for t in study.trials)
-    print(f"\n{len(done)} finished trials, {pruned} stopped early")
+    print(f"\n{len(done)} finished trials")
     print(f"{'trial':>5} {'loss MW':>11} {'MAPE':>7} {'epoch':>6} {'lr':>8} {'dropout':>7} {'d_model':>7} "
           f"{'layers':>6} {'patch':>5} {'batch':>5}")
     for trial in done:
@@ -149,23 +146,24 @@ def report_study(study):
     return done
 
 
-def make_study(storage, worker=None):
-    """The study, loaded from `storage` or created there. Each worker samples with its own seed, so two never try the
-    same settings in step; SQLite waits up to a minute for the other worker's writes."""
-    return optuna.create_study(
-        study_name=study_name, direction="minimize", load_if_exists=True,
-        storage=optuna.storages.RDBStorage(storage, engine_kwargs={"connect_args": {"timeout": 60}}),
-        sampler=optuna.samplers.TPESampler(seed=42 + (worker or 0)),
-        pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=1))
+def make_study(storage):
+    """The study, loaded from `storage` or created there: the sampler LightGBM's tuning uses (TPE, seed 42), and no
+    trial stopped early."""
+    return optuna.create_study(study_name=study_name, storage=storage, load_if_exists=True, direction="minimize",
+                               sampler=optuna.samplers.TPESampler(seed=42), pruner=optuna.pruners.NopPruner())
+
+
+def finished(study):
+    return sum(t.state == optuna.trial.TrialState.COMPLETE for t in study.trials)
 
 
 def run_trials(study, df, parts, trials, timeout=None, stop_at=None):
-    """Run trials until the study holds `trials` of them, counting those other workers are running; with `timeout`
-    (minutes), start none after that long, and with `stop_at` (a Unix time), none after then."""
+    """Run trials until `trials` of them have finished, as LightGBM's tuning counts them; with `timeout` (minutes),
+    start none after that long, and with `stop_at` (a Unix time), none after then."""
     started = time.perf_counter()
-    while len(study.trials) < trials:
+    while finished(study) < trials:
         if (timeout and time.perf_counter() - started > timeout * 60) or (stop_at and time.time() > stop_at):
-            print(f"stopped starting trials at the time limit, with {len(study.trials)} in the study", flush=True)
+            print(f"stopped starting trials at the time limit, with {finished(study)} finished", flush=True)
             break
         study.optimize(lambda trial: objective(trial, df, parts), n_trials=1)
 
@@ -177,12 +175,10 @@ if __name__ == "__main__":
                         help="where the tuned settings' forecasts are saved (the settings and models are saved next to it)")
     parser.add_argument("--import", dest="import_file", metavar="FILE", help="add the tuned forecasts made on another machine")
     parser.add_argument("--study", metavar="FILE", default="optuna_own_patchtst.db", help="the Optuna study's file")
-    parser.add_argument("--trials", type=int, default=40, help="how many trials to reach in total (default 40)")
+    parser.add_argument("--trials", type=int, default=40, help="how many finished trials to reach in total (default 40)")
     parser.add_argument("--timeout", type=float, help="stop starting new trials after this many minutes")
     parser.add_argument("--stop-at", type=float, help="stop starting new trials after this Unix time")
     parser.add_argument("--winner-only", action="store_true", help="start no trials: train the best one found so far")
-    parser.add_argument("--worker", type=int, help="run trials only, as this worker (0, 1, ...), until the study has "
-                                                   "--trials of them; the winner is trained by a run without --worker")
     args = parser.parse_args()
     storage = f"sqlite:///{Path(args.study).resolve()}"
 
@@ -197,18 +193,15 @@ if __name__ == "__main__":
         df, calib_days, test_days, calibration_start, split_date, weather = load(args.from_file)
         check_training_days(df.index, tuning_folds[0][0])
         parts = folds(df)
-        study = make_study(storage, args.worker)
-        if args.worker in (None, 0):
-            add_default_trial(study)
+        study = make_study(storage)
+        add_default_trial(study)
         print(f"tuning on {len(parts)} periods (" + ", ".join(f"{s} to {e}" for s, e in tuning_folds) + f"), "
-              f"{len(study.trials)} of {args.trials} trials in the study before", flush=True)
+              f"{finished(study)} of {args.trials} trials finished before", flush=True)
         if not args.winner_only:
             run_trials(study, df, parts, args.trials, args.timeout, args.stop_at)
         report_study(study)
-        if args.worker is not None:
-            raise SystemExit(f"worker {args.worker}: the study has {len(study.trials)} trials")
         unfinished = [t.number for t in study.trials if t.state == optuna.trial.TrialState.RUNNING]
-        if unfinished:  # a worker that was stopped mid-trial leaves it marked running; it isn't a candidate
+        if unfinished:  # a run stopped mid-trial leaves it marked running; it isn't a candidate
             print(f"trials {unfinished} never finished: the winner is chosen from the finished ones", flush=True)
         settings = best_settings(study.best_trial)
         out = Path(args.to_file).parent
