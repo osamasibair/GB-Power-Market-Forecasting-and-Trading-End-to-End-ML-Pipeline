@@ -5,12 +5,15 @@ This rewrites the transformer_forecasts and transformer_calibration tables; the 
 
 Every model that trains is trained with each of the seeds in forecast_windows.seeds on the same days (from
 forecast_windows.first_training_day), its forecasts averaged and its 80% range calibrated on the calibration year the
-same way (src/comparison.py). PatchTST is trained as published, with early stopping (patchtst.fit_published).
+same way (src/comparison.py). PatchTST is trained as published, with early stopping (patchtst.fit_published). Each
+LightGBM seed's forecasts are saved to data/lightgbm_runs.csv.gz, as every model's are (src/seed_scores.py scores each
+seed).
 
 LightGBM is scored in a separate process that never loads pytorch, so each library brings its own openmp threading
 library: on macOS having both in one process makes it crash or freeze.
     python src/train_patchtst.py                     # everything here (PatchTST is slow without a GPU)
     python src/train_patchtst.py --skip-patchtst     # the baseline and LightGBM only
+    python src/train_patchtst.py --lightgbm-only     # retrain LightGBM, replacing only its and the baseline's columns
 PatchTST on a GPU machine without the database (see src/gpu_files.py):
     python src/train_patchtst.py --from-file gpu_input.csv.gz --to-file patchtst_runs.csv.gz   # on the GPU
     python src/train_patchtst.py --import patchtst_runs.csv.gz                                  # here"""
@@ -36,14 +39,17 @@ from comparison import (
 from forecast_windows import day_windows, seeds
 
 models = Path("models")
+lightgbm_runs_file = "data/lightgbm_runs.csv.gz"
 
 
 def lightgbm_part():
     """The baseline and LightGBM (its 10%, 50% and 90% quantile models), each seed's forecasts averaged, with each
-    weather, with the dates and target the comparison uses. Runs in its own process."""
+    weather, with the dates and target the comparison uses, and each seed's forecasts as a runs table
+    (gpu_files.runs_table). Runs in its own process."""
     from comparison import column, training_rows
     from day_ahead import day_rows
     from forecast_windows import calibration_start, split_date
+    from gpu_files import runs_table
     from quantiles import train_quantile_models
     from train import features, target
 
@@ -56,16 +62,19 @@ def lightgbm_part():
     early = [train_quantile_models(training_rows(df, calibration_start), seed) for seed in seeds]
     final = [train_quantile_models(training_rows(df, split_date), seed) for seed in seeds]
 
-    def forecasts(fitted, rows_):
-        return seed_average([np.stack([f[q].predict(rows_[features]) for q in (0.1, 0.5, 0.9)], axis=-1) for f in fitted])
+    def seed_runs(fitted, rows_):
+        return [np.stack([f[q].predict(rows_[features]) for q in (0.1, 0.5, 0.9)], axis=-1) for f in fitted]
 
     out = {"split_date": split_date, "calibration_start": calibration_start, "target": target, "forecasts": {},
-           "calibration": {}}
+           "calibration": {}, "test_index": df.index[rows(test_days)], "calib_index": df.index[rows(calib_days)]}
+    runs = {}
     for name, (calib, test) in days.items():
-        calib_columns, test_columns, _ = calibrated(column("lightgbm", name), forecasts(early, calib),
-                                                    forecasts(final, test), calib[target].to_numpy())
+        calib_runs, test_runs = runs[name] = seed_runs(early, calib), seed_runs(final, test)
+        calib_columns, test_columns, _ = calibrated(column("lightgbm", name), seed_average(calib_runs),
+                                                    seed_average(test_runs), calib[target].to_numpy())
         out["forecasts"].update({column("baseline", name): test["demand_lag_336"].to_numpy(), **test_columns})
         out["calibration"].update(calib_columns)
+    out["runs"] = runs_table(runs, df.index, calib_days, test_days, seeds)
     return out
 
 
@@ -139,6 +148,21 @@ def save_runs(model, runs):
     save_table(calib_table, "transformer_calibration")
 
 
+def replace_lightgbm(test_table, calib_table, part):
+    """The saved tables with LightGBM's and the baseline's columns replaced by `part` (lightgbm_part's result) and
+    every other model's kept, after checking they cover the same half hours."""
+    from db import save_table
+
+    if not (test_table.index.equals(pd.DatetimeIndex(part["test_index"]))
+            and calib_table.index.equals(pd.DatetimeIndex(part["calib_index"]))):
+        raise SystemExit("the saved tables cover different half hours, run src/train_patchtst.py in full instead")
+    save_table(add_columns(test_table, part["forecasts"]), "transformer_forecasts")
+    save_table(add_columns(calib_table, part["calibration"]), "transformer_calibration")
+    print("replaced LightGBM's and the baseline's columns in transformer_forecasts and transformer_calibration")
+    keys = [column(m, w) for w in ("archive", "day_ahead") for m in ("baseline", "lightgbm")]
+    print_scores(scored(add_columns(test_table, part["forecasts"]), keys))
+
+
 def save_patchtst(runs, curve):
     """Add PatchTST's forecasts to the saved tables, and its learning curve."""
     from db import save_table
@@ -155,6 +179,8 @@ if __name__ == "__main__":
     parser.add_argument("--to-file", metavar="FILE", default="patchtst_runs.csv.gz", help="where --from-file saves the forecasts")
     parser.add_argument("--import", dest="import_file", metavar="FILE", help="add PatchTST forecasts made on another machine")
     parser.add_argument("--time-epoch", action="store_true", help="with --from-file: time one epoch, then stop")
+    parser.add_argument("--lightgbm-only", action="store_true",
+                        help="retrain LightGBM and replace only its and the baseline's columns, keeping every other model's")
     args = parser.parse_args()
 
     if args.from_file:
@@ -197,6 +223,14 @@ if __name__ == "__main__":
     with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
         first = pool.submit(lightgbm_part).result()
     split_date, calibration_start, target = first["split_date"], first["calibration_start"], first["target"]
+    first["runs"].to_csv(lightgbm_runs_file)
+    print(f"saved each LightGBM seed's forecasts to {lightgbm_runs_file}")
+    if args.lightgbm_only:
+        from db import load_table
+
+        test_table, calib_table = load_table("transformer_forecasts"), load_table("transformer_calibration")
+        replace_lightgbm(test_table, calib_table, first)
+        raise SystemExit
 
     df = load_features()
     check_training_days(df.index, calibration_start)

@@ -251,6 +251,7 @@ python src/tide.py --import data/tide_runs_42.csv.gz data/tide_runs_1.csv.gz dat
 python src/own_patchtst.py --import data/own_patchtst_runs.csv.gz   # the own PatchTST at its defaults (outside the comparison)
 python experiments/tuning/tune_lightgbm.py   # the tuning experiments (outside the comparison)
 python experiments/tuning/tune_patchtst.py --import data/own_patchtst_tuned_runs.csv.gz --study data/optuna_own_patchtst.db
+python src/seed_scores.py                  # every model's scores for each seed and its seeds' average
 python src/walkthrough.py                  # the tuned own PatchTST's attention and inputs for Inside the Transformer (needs models/own_patchtst_tuned_seed42.pt)
 python src/ensemble.py                     # every blend of every model, chosen on the calibration year
 python src/significance.py                 # Diebold-Mariano, bootstrap intervals and the model confidence set
@@ -354,7 +355,7 @@ flowchart LR
 | Train | `src/train.py` | Trains LightGBM (its 50% quantile model, at the library defaults) with a time based split and compares it with the baseline |
 | Quantiles | `src/quantiles.py` | Trains q10/q50/q90 models and calibrates the prediction intervals |
 | PatchTST | `src/patchtst.py`, `src/patchtst_official/`, `src/forecast_windows.py` | The official PatchTST at its published settings, with the official training loop and early stopping, and the forecast windows and training days every model shares |
-| Model comparison | `src/train_patchtst.py`, `src/comparison.py`, `src/gpu_files.py` | Scores the baseline, LightGBM and PatchTST on the same test days with three seeds averaged and the same calibration, and runs the GPU models from an exported file |
+| Model comparison | `src/train_patchtst.py`, `src/comparison.py`, `src/gpu_files.py`, `src/seed_scores.py` | Scores the baseline, LightGBM and PatchTST on the same test days with three seeds averaged and the same calibration, runs the GPU models from an exported file, and scores every model's seeds one by one and averaged |
 | Transformer figures | `src/plot_patchtst.py` | Draws a forecast week, the learning curve and the attribution heatmap into `docs/` |
 | Own PatchTST | `src/own_patchtst.py` | The official PatchTST with its flatten head replaced by a cross attention head, everything else the official model's, trained on the same days, seeds and calibration as every model; outside the comparison. Its tuned version is the Inside the Transformer page's model |
 | Transformer walkthrough | `src/walkthrough.py` | Saves the tuned own PatchTST's inputs, RevIN scaling and cross attention for every test day for the dashboard's Inside the Transformer page, and its influence figure |

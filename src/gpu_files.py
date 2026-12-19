@@ -71,6 +71,13 @@ def runs_frame(index, calib_days, test_days, calib_runs, test_runs, seeds, weath
     return pd.concat(parts)
 
 
+def runs_table(runs, index, calib_days, test_days, seeds):
+    """Every weather's runs ({weather: (calib runs, test runs)}, one (half hours, 3) array per seed) as one runs table,
+    the format every model's forecasts files use."""
+    return pd.concat([runs_frame(index, calib_days, test_days, calib, test, seeds, weather)
+                      for weather, (calib, test) in runs.items()])
+
+
 def read_runs(source, calib_times, test_times, weather="archive"):
     """Each seed's calibration-year and test-year forecasts made on another machine (a file, or a table read from one)
     with `weather`, (seeds, half hours, 3) each, checked against the half hours this machine expects."""

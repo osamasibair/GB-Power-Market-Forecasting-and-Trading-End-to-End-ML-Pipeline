@@ -13,7 +13,9 @@ never used to choose anything.
 
 - `tune_lightgbm.py`: LightGBM, 40 Optuna trials (number of trees, learning rate, leaves, minimum rows per leaf, row
   and column sampling, L2 penalty), starting from its library defaults (the comparison's LightGBM). Runs on the Mac in
-  about 1.5 to 4 hours. Results: the `lightgbm_tuned_forecasts` table and `docs/lightgbm_tuning.png`.
+  about 1.5 to 4 hours. Results: the `lightgbm_tuned_forecasts` table, each seed's forecasts in
+  `data/lightgbm_tuned_runs.csv.gz` and `docs/lightgbm_tuning.png`. Running it again once the 40 trials have finished
+  runs no more trials: it only trains the best settings again.
 - `tune_patchtst.py`: this project's own PatchTST (`src/own_patchtst.py`: the official PatchTST with its flatten head
   replaced by a cross attention head, fixed by design), 40 Optuna trials over the official model's settings (learning
   rate, dropout, model size, layers, patch length, batch size), starting from the published settings, run exactly as

@@ -12,7 +12,9 @@ gain from tuning is visible. LightGBM trains in seconds, so trials aren't pruned
 The tuned settings are then trained exactly as the comparison trains LightGBM (src/train_patchtst.py): its 10%, 50% and
 90% quantile models, three seeds averaged, trained before the calibration year to calibrate the range and before the
 test year to forecast it, scored with both weathers. The results go to the lightgbm_tuned_forecasts table, apart from
-the comparison's tables.
+the comparison's tables, and each seed's forecasts to data/lightgbm_tuned_runs.csv.gz, as every model's are
+(src/seed_scores.py scores each seed). Running this again once the 40 trials have finished runs no more trials: it only
+trains the best settings again.
 
 The study is saved in models/optuna_lightgbm_gb.db, so it can be stopped with Ctrl+C and resumed by running this again,
 and the best settings are written to models/lightgbm_tuned.json. Run after src/train_patchtst.py:
@@ -46,6 +48,7 @@ from forecast_windows import (
     split_date,
     tuning_folds,
 )
+from gpu_files import runs_table
 from train import features, target
 
 models = Path("models")
@@ -53,6 +56,7 @@ docs = Path("docs")
 tuned_path = models / "lightgbm_tuned.json"
 storage = f"sqlite:///{models / 'optuna_lightgbm_gb.db'}"
 table = "lightgbm_tuned_forecasts"
+runs_file = "data/lightgbm_tuned_runs.csv.gz"
 warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
 # LightGBM's library defaults, the comparison's version: the first trial
 defaults = {"n_estimators": 100, "learning_rate": 0.1, "num_leaves": 31, "min_child_samples": 20,
@@ -176,6 +180,8 @@ if __name__ == "__main__":
         days["day_ahead"] = (day_rows(df, calib_days, weather)[0], day_rows(df, test_days, weather)[0])
     print(f"\ntraining the tuned settings with seeds {', '.join(map(str, seeds))} (10%, 50% and 90% models, twice each)")
     runs = tuned_runs(df, days, best.params)
+    runs_table(runs, df.index, calib_days, test_days, seeds).to_csv(runs_file)
+    print(f"saved each seed's forecasts to {runs_file}")
     actual_calib, actual_test = calib[target].to_numpy(), test[target].to_numpy()
     out = {"actual": actual_test}
     for w, (calib_runs, test_runs) in runs.items():

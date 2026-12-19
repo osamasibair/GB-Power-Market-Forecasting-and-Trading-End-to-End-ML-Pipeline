@@ -26,8 +26,10 @@ so the comparison is about the models alone. Approved 30 Nov 2026.
   the last 25% of their training days (the official ETTm1 split's share), then train again on all the training days
   for the epochs that run chose, so they learn from the same days as the others. No model chooses anything on a year
   it's scored on.
-- **Three seeds** (42, 1 and 2) for every model that trains, its forecasts averaged. LightGBM at its defaults and
-  ridge have no randomness, so their seeds give the same forecasts.
+- **Three seeds** (42, 1 and 2) for every model that trains, its forecasts averaged, and each seed's forecasts saved
+  and scored as well as the average (`src/seed_scores.py`). LightGBM and ridge are given each seed as their random
+  seed, which changes nothing at their defaults, so their three seeds give the same forecasts. Zero-shot Chronos-2
+  isn't trained and has no seed setting, so it runs once.
 - **The same calibration and scoring.** Every model's 10%, 50% and 90% forecasts are sorted, then its 80% range is
   calibrated on the calibration year (September 2024 to August 2025) by the same conformal adjustment, never past the
   median. Ridge forecasts one value, so its range comes from its calibration-year errors. Every model is scored on the
