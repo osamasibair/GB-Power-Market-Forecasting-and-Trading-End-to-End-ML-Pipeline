@@ -1,4 +1,4 @@
-torch==2.14.1
-chronos-forecasting==2.3.2
+torch==2.16.0
+chronos-forecasting==3.0.0
 torchinfo==1.8.0
-optuna==5.0.0
+optuna==5.1.0
